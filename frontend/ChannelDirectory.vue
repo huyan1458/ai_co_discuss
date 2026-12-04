@@ -689,6 +689,19 @@ function with_descendants(room) {
   return [room, ...(children.value.get(room.id) || []).flatMap(with_descendants)];
 }
 
+const review_pinned = room => (view.value.launch?.host_experience?.review?.pinned_rooms || []).includes(room.id);
+/** Pin a room for MOSS's next review (or unpin it); it leaves the skipped rooms in the same write. Reads the latest list first. */
+async function pin_for_review(room, on) {
+  try {
+    await bridge.manage_experience();
+    const review = view.value.launch?.host_experience?.review || {};
+    const pinned = (review.pinned_rooms || []).filter(id => id !== room.id), excluded = review.exclude_rooms || [];
+    await bridge.manage_experience({ action: "review", mode: "set", pinned_rooms: on ? [...pinned, room.id] : pinned,
+      ...(on && excluded.includes(room.id) ? { exclude_rooms: excluded.filter(id => id !== room.id) } : {}) });
+    bridge.notify("info", on ? t("「{title}」会在下次复盘时一定看。", { title: room.title || room.id }) : t("已把「{title}」移出下次复盘。", { title: room.title || room.id }));
+  } catch (error) { bridge.notify("error", error.message); }
+}
+
 /** Keep actions targeted to the clicked channel without changing the open draft. */
 function actions(room) {
   const state = row_attention(room)?.kind;
@@ -701,6 +714,9 @@ function actions(room) {
     ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, current_room(room)) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("复制房间信息"), icon: "i-lucide-copy", onSelect: () => copy_reference(room) },
+    ...(view.value.launch?.host_experience?.review?.configured === false ? [] : [review_pinned(room)
+      ? { label: t("移出下次复盘"), icon: "i-lucide-sparkles", onSelect: () => pin_for_review(room, false) }
+      : { label: t("加入下次复盘"), icon: "i-lucide-sparkles", onSelect: () => pin_for_review(room, true) }]),
     { label: t("分享"), icon: "i-lucide-share-2", children: [
       { label: t("分享房间"), icon: "i-lucide-share-2", onSelect: () => emit("manage", { room, action: "share_prepare" }) },
       { label: t("AI 制作分享卡"), icon: "i-lucide-sparkles", onSelect: () => bridge.request_steward("share-card", t("房间：{title}（ID {id}）", { title: room.title, id: room.id })) },

@@ -6257,7 +6257,9 @@ def dispatch_record(connection, message):
         reasons.add("host_withdraw")
     if withdrawal:
         reasons.add("user_rewind" if withdrawal["kind"] == "rewound" else "user_stop_or_retract")
+    basis = connection.execute("SELECT experience_id FROM message_host_experience WHERE message_id=?", (message_id,)).fetchone()
     return {"room_id": message["room_id"], "message_id": message_id, "created_at": message["created_at"], "archived": False,
+            "experience_id": basis[0] if basis else None,
             "chain_id": requests[0]["chain_id"], "reason": reason,
             "host_version": version_fields(versions[0]) if versions else None, "host_run": versions[0] if versions else None,
             "members": members, "withdrawn": bool(host_withdrawal or withdrawal),
@@ -6267,19 +6269,24 @@ def dispatch_record(connection, message):
             "intervention_reasons": dispatch_reasons(connection, message["room_id"], "message_id", message_id)}
 
 
-def list_dispatches(connection, after, room_id=None):
+def list_dispatches(connection, after, room_id=None, window=(None, None)):
     """Page live dispatches and retained ratings together by global message ID."""
     if not connection.in_transaction:
         connection.execute("BEGIN")
+    start, end = window
     rows = connection.execute(f"""SELECT m.id,m.room_id,m.created_at,m.text,NULL AS snapshot FROM messages m
         WHERE m.id>? AND (? IS NULL OR m.room_id=?)
+            AND (? IS NULL OR julianday(m.created_at)>=julianday(?)) AND (? IS NULL OR julianday(m.created_at)<=julianday(?))
             AND NOT EXISTS(SELECT 1 FROM room_directory d WHERE d.room_id=m.room_id AND d.system_kind<>'')
             AND {HOST_DISPATCH_SQL}
         UNION ALL SELECT c.message_id,c.room_id,NULL,NULL,c.snapshot FROM dispatch_feedback_cases c
         WHERE c.message_id>? AND (? IS NULL OR c.room_id=?)
+            AND (? IS NULL OR julianday(json_extract(c.snapshot,'$.created_at'))>=julianday(?))
+            AND (? IS NULL OR julianday(json_extract(c.snapshot,'$.created_at'))<=julianday(?))
             AND NOT EXISTS(SELECT 1 FROM room_directory d WHERE d.room_id=c.room_id AND d.system_kind<>'')
             AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=c.message_id)
-        ORDER BY 1 LIMIT ?""", (after, room_id, room_id, after, room_id, room_id, FEEDBACK_CASES_PAGE + 1)).fetchall()
+        ORDER BY 1 LIMIT ?""", (after, room_id, room_id, start, start, end, end,
+                          after, room_id, room_id, start, start, end, end, FEEDBACK_CASES_PAGE + 1)).fetchall()
     records = [read_dispatch_case(row["snapshot"]) if row["snapshot"] is not None else dispatch_record(connection, row)
                for row in rows[:FEEDBACK_CASES_PAGE]]
     return {"records": records, "next_after": records[-1]["message_id"] if len(rows) > FEEDBACK_CASES_PAGE else None}
@@ -6421,9 +6428,10 @@ def chain_operation(connection, event, data, changes, requests):
 
 def chain_execution_totals(connection, requests):
     """Deduplicate executions and total their known usage by final outcome."""
-    attempts = {}
+    attempts, retried = {}, False
     for request in requests:
         for attempt in dispatch_attempts(connection, request):
+            retried |= attempt["retried"]
             reason = attempt["invalidation_reason"]
             withdrawn = attempt["execution_id"] == request["execution_id"] and request["withdrawal"]
             dispatched = request["created_by"] == "host" and request["purpose"] == "ask"
@@ -6441,7 +6449,7 @@ def chain_execution_totals(connection, requests):
             with_usage += 1
             for key, value in usage.items():
                 totals[segment][key] += value
-    return {**totals, "with_usage": with_usage, "executions": len(attempts)}, attempts.keys()
+    return {**totals, "with_usage": with_usage, "executions": len(attempts)}, attempts.keys(), retried
 
 
 def version_fields(run):
@@ -6467,7 +6475,7 @@ def dispatch_chain_record(connection, source, events):
     invalidated = {reason: [record["message_id"] for record in dispatches if reason in record["invalidation_reasons"]]
                    for reason in DISPATCH_INVALIDATIONS}
     ended = all(row["request_status"] not in ("pending", "delivering") for row in requests)
-    tokens, execution_ids = chain_execution_totals(connection, requests)
+    tokens, execution_ids, retried = chain_execution_totals(connection, requests)
     return {"room_id": room_id, "chain_id": chain_id, "source_message_id": chain_id,
             "started_at": source["created_at"], "ended": ended,
             "dispatch_messages": len(dispatches), "dispatch_requests": sum(len(record["members"]) for record in dispatches),
@@ -6475,19 +6483,21 @@ def dispatch_chain_record(connection, source, events):
             "user_interventions": chain_user_interventions(connection, requests, events, dispatches),
             "intervention_reasons": dispatch_reasons(connection, room_id, "chain_id", chain_id),
             "unhandled_failure": ended and any(row["request_status"] == "failed" for row in requests),
-            "tokens": tokens, "host_versions": chain_host_versions(connection, execution_ids)}
+            "tokens": tokens, "retried": retried, "host_versions": chain_host_versions(connection, execution_ids)}
 
 
-def list_dispatch_chains(connection, after, room_id=None):
+def list_dispatch_chains(connection, after, room_id=None, window=(None, None)):
     """Page current task chains by the globally ordered initiating message ID."""
     if not connection.in_transaction:
         connection.execute("BEGIN")
+    start, end = window
     rows = connection.execute("""SELECT m.id,m.room_id,m.created_at FROM messages m
         WHERE m.id>? AND (? IS NULL OR m.room_id=?)
+        AND (? IS NULL OR julianday(m.created_at)>=julianday(?)) AND (? IS NULL OR julianday(m.created_at)<=julianday(?))
         AND NOT EXISTS(SELECT 1 FROM room_directory d WHERE d.room_id=m.room_id AND d.system_kind<>'') AND (
             EXISTS(SELECT 1 FROM member_requests r WHERE r.room_id=m.room_id AND r.chain_id=m.id) OR
             EXISTS(SELECT 1 FROM member_requests r WHERE r.message_id=m.id AND r.chain_id=0))
-        ORDER BY m.id LIMIT ?""", (after, room_id, room_id, FEEDBACK_CASES_PAGE + 1)).fetchall()
+        ORDER BY m.id LIMIT ?""", (after, room_id, room_id, start, start, end, end, FEEDBACK_CASES_PAGE + 1)).fetchall()
     page = rows[:FEEDBACK_CASES_PAGE]
     events = {room: dispatch_intervention_events(connection, room) for room in {row["room_id"] for row in page}}
     records = [dispatch_chain_record(connection, row, events[row["room_id"]]) for row in page]
@@ -9256,7 +9266,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if view not in ("messages", "chains") or not 0 <= after < 2**63:
                 raise ValueError(Text('派活记录的视图或游标无效'))
             listing = list_dispatch_chains if view == "chains" else list_dispatches
-            return self.respond(listing(connection, after, params.get("room")))
+            return self.respond(listing(connection, after, params.get("room"), (params.get("from"), params.get("to"))))
         if parts[1:2] in (["machines"], ["remote-launches"]):
             return self.handle_remote_launch_api(connection, parts, method)
         if parts == ["api", "revisions"] and method == "GET":

@@ -57,7 +57,7 @@ import { site_fetch } from './entry_client.mjs';
 import { channel_locale, t, with_channel_locale } from './i18n.mjs';
 import { EXPERIENCE_REVIEW_DUTY, edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_access, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
 import { duty_schedule_options } from './steward.mjs';
-import { proactive_settings, revise_proactive_list, scheduled_review_status, steward_proactive_tick } from './steward_proactive.mjs';
+import { proactive_settings, read_review_context, review_context, review_preferences, review_records, revise_proactive_list, run_experience_review_now, scheduled_review_status, steward_proactive_tick } from './steward_proactive.mjs';
 import { HOST_MODEL_FIELDS, host_configure_items, host_room_limit, without_host_item } from './host_permissions.mjs';
 import { guest_protection, guest_state_of, guest_withheld, HOST_ACTION_ITEMS, HOST_ITEMS, HOST_LEGACY_ITEMS, host_allowed, host_observer_protected, host_permission_fields, host_permissions, host_refusal, normalize_host_permissions } from './host_permissions.mjs';
 
@@ -222,7 +222,9 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch templates [--file FILE]
       codiscuss launch experience list|add|edit|remove|enable|disable|accept|reject|dismiss|go|refine [--id ID] [--file JSON]
       codiscuss launch experience-propose --message ID --file JSON
-      codiscuss launch experience review on|off [--at HH:MM [--timezone IANA]]
+      codiscuss launch experience review status|on|off|set|run
+        [--at HH:MM] [--timezone IANA] [--rule on|off] [--workflow on|off]
+        [--lenses friction,smooth,costly,used_rules] [--exclude-rooms ROOM1,ROOM2] [--pin-rooms ROOM1,ROOM2]
         ${t('所有经验均为全局。添加或编辑时，JSON 文件填 text。')}
       codiscuss launch experience confirm|resolve|direct-enable|retry|revoke-source|distill --id ID [--file JSON]
       codiscuss launch experience-moss --file JSON
@@ -1586,54 +1588,137 @@ export async function refine_send(home, input) {
 
 const verified_source = Symbol();
 const internal_admission = Symbol();
+const review_policy = Symbol();
+const reviewed_pins = Symbol();
 
 /** Read schedule state from the same duty list MOSS manages. */
-function experience_review_status(home) {
-  const settings = launch_settings(home);
-  const steward = settings.steward;
-  const duty = steward?.proactive?.duties?.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
-  return { configured: Boolean(steward?.adapter), enabled: Boolean(steward?.adapter && duty), at: duty?.schedule.at || '08:00',
-    ...(duty ? { timezone: duty.schedule.timezone || null } : {}),
-    ...scheduled_review_status(home, duty, settings.host_experience?.reviews) };
+function experience_duty(settings) {
+  return settings.steward?.proactive?.duties?.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
 }
 
-/** Change the account's daily inspection duty. No separate switch is stored. */
+function experience_review_status(home) {
+  const settings = launch_settings(home), duty = experience_duty(settings);
+  const configured = Boolean(settings.steward?.adapter), enabled = Boolean(configured && duty && !duty.disabled);
+  return { configured, enabled, at: duty?.schedule.at || '08:00',
+    ...(duty ? { timezone: duty.schedule.timezone || null } : {}), ...review_preferences(duty),
+    ...scheduled_review_status(home, enabled ? duty : null, settings.host_experience?.reviews) };
+}
+
+function review_duty(old, input) {
+  const text = t('执行主持人经验每日排查。先读 dispatch-analysis 技能的“每日排查”一节。');
+  const [entry] = revise_proactive_list({ duties: [] }, 'duties', 'add', { text,
+    schedule: { at: input.at ?? old?.schedule.at ?? '08:00',
+      timezone: Object.hasOwn(input, 'timezone') && input.timezone !== undefined ? input.timezone ?? undefined : old?.schedule.timezone } });
+  const disabled = input.mode === 'off' || (input.mode === 'set' && (!old || old.disabled));
+  const same_time = old?.schedule.at === entry.schedule.at && old?.schedule.timezone === entry.schedule.timezone;
+  const pref = review_preferences(old, input);
+  const pin_tokens = Object.fromEntries(pref.pinned_rooms.map(id => [id, Object.hasOwn(old?.pin_tokens || {}, id) ? old.pin_tokens[id] : randomUUID()]));
+  return { ...entry, ...pref, pin_tokens, id: EXPERIENCE_REVIEW_DUTY, disabled,
+    created_at: old?.created_at ?? entry.created_at,
+    schedule_changed_at: same_time && (disabled || !old.disabled) ? old.schedule_changed_at ?? old.created_at : entry.created_at };
+}
+
+/** Read, patch, repeat or toggle the account's dedicated review duty. */
 export async function experience_review(home, input) {
-  if (!['on', 'off'].includes(input.mode)) throw new Error(t('每日排查须指定 on 或 off。'));
+  if (input.mode === 'status') return account_experiences(home, { action: 'list' });
+  const settings = launch_settings(home);
+  if (input.mode === 'run') {
+    if (!settings.steward?.adapter) throw new Error(t('请先配置 MOSS。'));
+    await steward_command(home, 'steward', { open: true });
+    const latest = launch_settings(home);
+    const current = await registered_steward(home, latest.steward?.room_id);
+    if (!current || !latest.steward?.adapter) throw new Error(t('请先配置 MOSS。'));
+    const duty = review_duty(experience_duty(latest), { mode: 'set' });
+    const manual_run = await run_experience_review_now(current.config, duty, latest.host_experience?.reviews || []);
+    if (!manual_run.message_id) throw new Error(t('未能派出立即复盘。'));
+    return { ...account_experiences(home, { action: 'list' }), manual_run };
+  }
+  if (!['on', 'off', 'set'].includes(input.mode)) throw new Error(t('每日复盘须指定 status、on、off、set 或 run。'));
+  review_duty(experience_duty(settings), input);
   if (input.mode === 'on') {
-    if (!experience_review_status(home).configured) throw new Error(t('请先配置 MOSS。'));
-    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.at ?? '08:00')) throw new Error(t('每日排查时间须为 HH:MM。'));
+    if (!settings.steward?.adapter) throw new Error(t('请先配置 MOSS。'));
     await steward_command(home, 'steward', { open: true });
   }
   const release = acquire_lock(join(home, 'steward-command'));
   try {
-    const previous = proactive_settings(launch_settings(home).steward?.proactive);
-    const old = previous.duties.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
-    let duties = previous.duties.filter(item => item.id !== EXPERIENCE_REVIEW_DUTY);
-    if (input.mode === 'on') {
-      if (!experience_review_status(home).configured) throw new Error(t('请先配置 MOSS。'));
-      const text = t('执行主持人经验每日排查。先读 dispatch-analysis 技能的“每日排查”一节。');
-      const [entry] = revise_proactive_list({ duties: [] }, 'duties', 'add', { text,
-        schedule: { at: input.at ?? old?.schedule.at ?? '08:00', timezone: input.timezone || (input.at ? undefined : old?.schedule.timezone) } });
-      const same_time = old?.schedule.at === entry.schedule.at && old?.schedule.timezone === entry.schedule.timezone;
-      duties = [...duties, { ...entry, id: EXPERIENCE_REVIEW_DUTY, created_at: old?.created_at ?? entry.created_at,
-        schedule_changed_at: same_time ? old.schedule_changed_at ?? old.created_at : entry.created_at }];
-    }
+    const current = launch_settings(home);
+    if (input.mode === 'on' && !current.steward?.adapter) throw new Error(t('请先配置 MOSS。'));
+    const previous = proactive_settings(current.steward?.proactive);
+    const duty = review_duty(experience_duty(current), input);
+    const duties = [...previous.duties.filter(item => item.id !== EXPERIENCE_REVIEW_DUTY), duty];
     save_launch_settings(home, {}, { proactive: { ...previous, duties } });
     return account_experiences(home, { action: 'list' });
   } finally { release(); }
 }
 
-async function experience_dispatches(home, site, token, input) {
+function experience_review_args(mode, flags) {
+  const kinds = {};
+  for (const kind of ['rule', 'workflow']) {
+    if (flags[kind] === undefined) continue;
+    if (!['on', 'off'].includes(flags[kind])) throw new Error(t('建议类型参数须为 on 或 off。'));
+    kinds[kind] = flags[kind] === 'on';
+  }
+  return { mode: mode || 'status', at: flags.at, timezone: flags.timezone,
+    ...(Object.keys(kinds).length ? { kinds } : {}),
+    ...(flags.lenses !== undefined ? { lenses: flags.lenses.split(',') } : {}),
+    ...(flags['exclude-rooms'] !== undefined ? { exclude_rooms: flags['exclude-rooms'] ? flags['exclude-rooms'].split(',') : [] } : {}),
+    ...(flags['pin-rooms'] !== undefined ? { pinned_rooms: flags['pin-rooms'] ? flags['pin-rooms'].split(',') : [] } : {}) };
+}
+
+function verify_review_suggestion(settings, input, snapshot) {
+  const pref = review_preferences(experience_duty(settings));
+  const prior = settings.host_experience?.suggestions?.find(item => input.update && item.id === input.update);
+  const kind = input.kind ?? prior?.kind ?? 'rule';
+  if (!['rule', 'workflow'].includes(kind) || !pref.kinds[kind] || snapshot?.kinds[kind] === false)
+    throw new Error(t('此类复盘建议未启用。'));
+  const excluded = new Set([...pref.exclude_rooms, ...(snapshot?.exclude_rooms || [])]);
+  const rooms = [input.room_id, ...(Array.isArray(input.extra_sources) ? input.extra_sources.map(row => row?.room_id) : [])];
+  if (rooms.some(id => excluded.has(id))) throw new Error(t('复盘不能引用已排除的房间。'));
+  if (snapshot?.rooms && rooms.some(id => id && !snapshot.rooms.some(room => room.room_id === id)))
+    throw new Error(t('复盘不能引用本次未入选的房间。'));
+}
+
+function verify_review_evidence(settings, { input, source, extra }) {
+  const prior = settings.host_experience?.suggestions?.find(item => input.update && item.id === input.update);
+  const kind = input.kind ?? prior?.kind ?? 'rule';
+  const minimum = kind === 'workflow' ? 3 : 2;
+  const sources = [...(prior ? prior.sources || [prior.source] : [source]), ...extra].filter(row => row?.room_id && row.message_id);
+  if (new Set(sources.map(row => row.room_id + ':' + row.message_id)).size < minimum)
+    throw new Error(kind === 'workflow' ? t('工作流建议至少需要 3 处不同的已核实依据。') : t('经验建议至少需要 2 处不同的已核实依据。'));
+}
+
+function clear_reviewed_pins(settings, tokens) {
+  const duty = experience_duty(settings);
+  if (!duty?.pinned_rooms?.length || !tokens) return;
+  const pinned_rooms = duty.pinned_rooms.filter(id => !Object.hasOwn(tokens, id) || !tokens[id] || tokens[id] !== duty.pin_tokens?.[id]);
+  const next = { ...duty, pinned_rooms, pin_tokens: Object.fromEntries(pinned_rooms.map(id => [id, duty.pin_tokens?.[id]])) };
+  const proactive = settings.steward.proactive;
+  settings.steward = { ...settings.steward, proactive: { ...proactive,
+    duties: proactive.duties.map(row => row.id === EXPERIENCE_REVIEW_DUTY ? next : row) } };
+}
+
+async function experience_dispatches(home, site, token, input, context) {
   const params = new URLSearchParams({ after: String(Math.max(0, Number(input.after) || 0)),
-    view: input.view === 'chains' ? 'chains' : 'messages' });
+    view: input.view === 'chains' ? 'chains' : 'messages', from: context.from, to: context.to });
   const result = await site_request(site, '/api/dispatches?' + params, token);
-  const cutoff = Date.now() - 86400000;
   const url = new URL(await phone_link(home, site, '') || site);
   url.searchParams.delete('room');
   url.searchParams.set('page', 'experience');
-  return { records: result.records.filter(item => Date.parse(item.created_at || item.started_at) >= cutoff),
+  return { records: review_records(result.records, context),
     next_after: result.next_after, url: url.href };
+}
+
+/** Verify further evidence with the same room-read restrictions as the first source. */
+async function experience_extra_sources(site, token, rows, opts) {
+  const extra = [];
+  for (const item of Array.isArray(rows) ? rows.slice(0, 8) : []) {
+    const other = Number(item?.message_id);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(item?.room_id || '') || !Number.isSafeInteger(other) || other < 1) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    const tail = tail_path => site_request(site, '/api/rooms/' + item.room_id + tail_path, token, undefined, opts);
+    if ((await tail('')).system_kind) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    extra.push(verified_message_source(await tail('/messages/' + other), { room: item.room_id }, other, 'moss'));
+  }
+  return extra;
 }
 
 /** Verify the registered main MOSS identity and read the source on its own local site. */
@@ -1645,29 +1730,40 @@ export async function moss_experience(home, access_file, input) {
       !Object.values(current.config.members).some(member => member.token === access.token))
     throw new Error(t('只有主理人能跨房间提交经验建议。'));
   if (['admission-read', 'admission-result'].includes(input.action)) return moss_admission(home, current, access, input);
+  const settings = launch_settings(home);
+  const report_id = input.action === 'record' && input.room_id === current.config.room ? input.message_id : input.review_id;
+  const review = await current_review(current.config, access, report_id == null ? null : Number(report_id));
+  if (input.review_id != null && !review) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+  const snapshot = read_review_context(review);
   if (input.action === 'data') {
     const data = account_experiences(home, { action: 'list' });
-    const records = await experience_dispatches(home, current.config.site, access.token, input);
-    return { ...data, ...records };
+    const duty = experience_duty(settings);
+    const saved_reports = review ? settings.host_experience?.reviews || [] : [];
+    const context = snapshot || review_context(duty, saved_reports, review ? new Date(review.created_at) : undefined);
+    const pref = review_preferences(duty);
+    context.exclude_rooms = [...new Set([...context.exclude_rooms, ...pref.exclude_rooms])];
+    for (const kind of ['rule', 'workflow']) context.kinds[kind] &&= pref.kinds[kind];
+    if (context.rooms) context.rooms = context.rooms.filter(row => !context.exclude_rooms.includes(row.room_id));
+    const records = await experience_dispatches(home, current.config.site, access.token, input, context);
+    const { pin_tokens: _tokens, ...public_context } = context;
+    return { ...data, ...records, review_context: public_context };
   }
+  if (input.action !== 'record') verify_review_suggestion(settings, input, snapshot);
   const room_id = input.room_id, number = Number(input.message_id);
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(room_id || '') || !Number.isSafeInteger(number) || number < 1 ||
       Object.hasOwn(input, 'excerpt') || Object.hasOwn(input, 'source'))
     throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
   const opts = { 'X-Discussion-Read-Only': '1' };
-  // Further evidence (other rooms, other messages) is read and checked the same way as the first source.
-  const extra = [];
-  for (const item of Array.isArray(input.extra_sources) ? input.extra_sources.slice(0, 8) : []) {
-    const other = Number(item?.message_id);
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(item?.room_id || '') || !Number.isSafeInteger(other) || other < 1) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
-    const tail = tail_path => site_request(current.config.site, '/api/rooms/' + item.room_id + tail_path, access.token, undefined, opts);
-    if ((await tail('')).system_kind) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
-    extra.push(verified_message_source(await tail('/messages/' + other), { room: item.room_id }, other, 'moss'));
-  }
+  const extra = await experience_extra_sources(current.config.site, access.token, input.extra_sources, opts);
   if (input.action === 'record' && room_id === current.config.room) {
     const message = await api(current.config, '/messages/' + number, undefined, access.token);
     if (message.texts?.template !== 'steward_scheduled' || message.texts.text?.params?.duty_id !== EXPERIENCE_REVIEW_DUTY) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
-    return save_experience_review(home, current.config, message, number, input, 'moss');
+    if (read_review_context(message)?.rooms && review?.id !== number) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    const execution = review?.id === number ? await api(current.config, '/executions/' + access.execution_id, undefined, access.token).catch(() => null) : null;
+    const release = acquire_lock(join(home, 'steward-command'));
+    try {
+      return save_experience_review(home, current.config, message, number, input, 'moss', { usage: execution?.execution?.usage ?? execution?.usage });
+    } finally { release(); }
   }
   // A refinement answers the owner's request in MOSS's own window, and only for a suggestion that request quotes.
   if (input.update != null) {
@@ -1677,7 +1773,7 @@ export async function moss_experience(home, access_file, input) {
     const waiting = account_experiences(home, { action: 'list' }).suggestions.find(item => item.id === input.update);
     if (!String(message.text || '').includes(String(input.update)) || waiting?.status !== 'refining' || !waiting.refine_submission || waiting.refine_submission !== message.submission_id)
       throw new Error(t('深化须引用你在主理人窗口交回建议的那条消息。'));
-    return save_experience_review(home, current.config, message, number, input, 'moss', { extra });
+    return save_experience_review(home, current.config, message, number, input, 'moss', { extra, snapshot });
   }
   const read = tail => site_request(current.config.site, '/api/rooms/' + room_id + tail, access.token, undefined, opts);
   const room = await read('');
@@ -1686,7 +1782,7 @@ export async function moss_experience(home, access_file, input) {
   const path = registered_room_path(home, current.config.site, room_id);
   const project = path ? configuration_snapshot(path).config.cwd : '';
   return save_experience_review(home, { room: room_id, cwd: project, site: current.config.site }, message, number, input, 'moss',
-    { extra, review_id: await current_review(current.config, access) });
+    { extra, review_id: review?.id ?? null, snapshot });
 }
 
 function write_admission(home, input) {
@@ -1744,13 +1840,13 @@ export async function deliver_experience_admission(home, deliver = steward_comma
 }
 
 /** The daily-review trigger this MOSS execution is answering, so its suggestions join that report and no other. */
-async function current_review(config, access) {
+async function current_review(config, access, message_id = null) {
   if (!Number.isSafeInteger(access.execution_id)) return null;
   const room = await api(config, '', undefined, access.token);
   for (const request of room.free?.requests || []) {
-    if (request.execution_id !== access.execution_id) continue;
+    if (request.execution_id !== access.execution_id || (message_id !== null && request.message_id !== message_id)) continue;
     const message = await api(config, '/messages/' + request.message_id, undefined, access.token);
-    if (message.texts?.template === 'steward_scheduled' && message.texts.text?.params?.duty_id === EXPERIENCE_REVIEW_DUTY) return request.message_id;
+    if (message.texts?.template === 'steward_scheduled' && message.texts.text?.params?.duty_id === EXPERIENCE_REVIEW_DUTY) return message;
   }
   return null;
 }
@@ -1773,13 +1869,17 @@ function verified_message_source(message, config, number, kind, input = {}) {
   return { kind, room_id: config.room, message_id: number, cited: owner ? 'user' : scheduled ? 'scheduled' : 'dispatch', project: config.cwd || '', excerpt: [...String(message.text || '')].slice(0, 200).join('') };
 }
 
-function save_experience_review(home, config, message, number, input, kind, { execution_id = null, extra = [], review_id = null } = {}) {
+function save_experience_review(home, config, message, number, input, kind, { execution_id = null, extra = [], review_id = null, snapshot = null, usage = null } = {}) {
+  const context = input.action === 'record' ? read_review_context(message) : null;
   const source = { ...verified_message_source(message, config, number, kind, input),
+    ...(context ? { manual: context.manual, from: context.from, to: context.to,
+      ...(context.rooms ? { review_rooms: context.rooms, review_tokens: usage?.input != null && usage?.output != null ? usage.input + usage.output : null } : {}) } : {}),
     ...(input.stage === 'intent' && input.kind !== 'workflow' ? { full_text: String(message.text || '').slice(0, 4000) } : {}), ...(execution_id ? { execution_id } : {}), ...(review_id ? { review_id } : {}) };
   // Only fields the program verified travel with the suggestion: further sources are replaced by the checked list.
   const { extra_sources: _unchecked, ...fields } = input;
   const experience = { ...fields, action: input.action === 'record' ? 'record' : 'propose', ...(extra.length ? { extra_sources: extra } : {}) };
-  save_launch_settings(home, { experience, [verified_source]: source });
+  save_launch_settings(home, { experience, [verified_source]: source,
+    ...(kind === 'moss' && input.action !== 'record' ? { [review_policy]: { input, snapshot, source, extra } } : {}), [reviewed_pins]: context?.pin_tokens });
   return { proposed: input.action !== 'record', recorded: input.action === 'record', url: config.site ? config.site + '/?page=experience' : undefined };
 }
 
@@ -1822,8 +1922,13 @@ export function save_launch_settings(home, input, steward_patch = null, update_s
       settings.host_experience = experiences(previous);
       const expired = has_expired_experience(settings.host_experience);
       if (Object.hasOwn(prompts || {}, 'host')) queue_legacy_experience(settings.host_experience, prompts.host);
+      if (input[review_policy]) {
+        verify_review_suggestion(previous, input[review_policy].input, input[review_policy].snapshot);
+        verify_review_evidence(previous, input[review_policy]);
+      }
       if (input.experience) change_managed_experience(settings.host_experience, input.experience, input[verified_source],
         input[internal_admission] === true, Boolean(settings.steward?.adapter));
+      if (input[reviewed_pins]) clear_reviewed_pins(settings, input[reviewed_pins]);
       if (expired || input.experience?.action !== 'list') settings.host_experience.revision = (settings.host_experience.revision || 0) + 1;
     }
     if (prompts) settings.system_prompts = merge_system_prompts(previous.system_prompts, prompts);
@@ -6338,7 +6443,7 @@ async function update_steward_list(home, field, input) {
   const settings = launch_settings(home);
   const proactive = proactive_settings(settings.steward?.proactive);
   const action = input.action || (field === 'mutes' ? 'add' : '');
-  if (action === 'list' && field === 'duties') return { duties: proactive.duties };
+  if (action === 'list' && field === 'duties') return { duties: proactive.duties.filter(duty => !duty.disabled) };
   if (field === 'mutes' && action === 'add') input = { ...input, text: await steward_mute_text(home, settings, input.message_id) };
   if (field === 'duties' && input.schedule && input.deliver == null) {
     input = { ...input, deliver: can_notify(home) ? 'channel' : 'window' };
@@ -6371,7 +6476,7 @@ export async function poll_steward_proactive(home, { admit = deliver_experience_
     const current = () => proactive_settings(launch_settings(home).steward?.proactive);
     const settings = launch_settings(home).steward;
     const proactive = current();
-    const registration = proactive.duties.some(item => item.schedule || proactive.enabled) ? await registered_steward(home, settings?.room_id) : null;
+    const registration = proactive.duties.some(item => !item.disabled && (item.schedule || proactive.enabled)) ? await registered_steward(home, settings?.room_id) : null;
     await tick(home, registration?.config, proactive, { current, log });
   } catch (error) {
     log(`MOSS scheduled duties: ${error.message}`);
@@ -6734,7 +6839,7 @@ function host_rule_command(op, id, values) {
 export async function launch_main(args = process.argv.slice(2), input_text) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     file: { type: 'string' }, 'dry-run': { type: 'boolean' }, browser: { type: 'boolean' }, remote: { type: 'boolean' }, device: { type: 'string' },
-    'configuration-locked': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, overwrite: { type: 'boolean' }, at: { type: 'string' }, timezone: { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, preset: { type: 'string' }, workflow: { type: 'string' }, from: { type: 'string' },
+    'configuration-locked': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, overwrite: { type: 'boolean' }, at: { type: 'string' }, timezone: { type: 'string' }, rule: { type: 'string' }, lenses: { type: 'string' }, 'exclude-rooms': { type: 'string' }, 'pin-rooms': { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, preset: { type: 'string' }, workflow: { type: 'string' }, from: { type: 'string' },
     'overwrite-preset': { type: 'boolean' }, 'replace-knowledge': { type: 'boolean' },
     'project-id': { type: 'string' }, 'project-access': { type: 'string' }, scope: { type: 'string' }, project: { type: 'string' }, draft: { type: 'string' }, 'access-file': { type: 'string' }, dir: { type: 'string' }, card: { type: 'string' }, sub: { type: 'string' }, id: { type: 'string' },
     member: { type: 'string' }, order: { type: 'string' }, revision: { type: 'string' }, name: { type: 'string' }, access: { type: 'string' },
@@ -6807,7 +6912,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
       return process.stdout.write(JSON.stringify(result) + '\n');
     }
     if (process.env.DISCUSS_ACCESS_FILE || values['access-file']) throw new Error(t('只有用户能管理经验。'));
-    if (positionals[1] === 'review') return process.stdout.write(JSON.stringify(await experience_review(home, { mode: positionals[2], at: values.at, timezone: values.timezone })) + '\n');
+    if (positionals[1] === 'review') return process.stdout.write(JSON.stringify(await experience_review(home, experience_review_args(positionals[2], values))) + '\n');
     input.action = positionals[1] || 'list';
     if (values.id) input.id = values.id;
     if (input.action === 'go') return process.stdout.write(JSON.stringify(await start_intent(home, input.id)) + '\n');

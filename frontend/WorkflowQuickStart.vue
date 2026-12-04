@@ -28,8 +28,8 @@ function pick(item) {
 
 <template>
   <section v-if="loading || candidates.length" class="workflow-quick-start" :aria-label="t('选一个工作流开始')" :inert="disabled || undefined">
-    <p class="workflow-quick-start-title">{{ t("或选一个工作流开始") }}</p>
-    <WorkflowPicker :items="candidates" :loading="loading" max-height="min(36vh, 330px)" @pick="pick" />
+    <p class="workflow-quick-start-title">{{ t("选一个工作流开始") }}</p>
+    <WorkflowPicker :items="candidates" :loading="loading" max-height="var(--quick-start-cards, min(36vh, 330px))" @pick="pick" />
     <InviteDialog v-model:open="inviting" :workflow-id="invite_key" @update:open="(value) => { if (!value) invite_key = ''; }" />
   </section>
 </template>

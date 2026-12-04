@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.9 (2026-12-03 22:23)
+
+- New: Click "Review now" to run a "Daily review" right away; if the last one failed or is still pending, the card shows when and why in orange.
+- Changed: Conflict choices use shorter buttons such as "Replace" and "Keep both", and review reports expand in place.
+- Changed: The "Scheduling" tab now appears only in MOSS windows, not in regular rooms.
+
 ## 0.6.8 (2026-12-03 21:05)
 
 - New: Expand "Room performance" under "Details" in the analytics report to see each room's model usage and delivery times, and jump into a room.

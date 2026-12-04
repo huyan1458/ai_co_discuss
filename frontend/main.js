@@ -88,5 +88,42 @@ function keep_page_pinned() {
 window.addEventListener("scroll", keep_page_pinned, { passive: true });
 window.visualViewport?.addEventListener("scroll", keep_page_pinned);
 
+/** Whether `node` itself can still scroll by the finger's movement (`dx`/`dy` > 0 moves the content forward). */
+function scrolls_further(node, dx, dy) {
+  const style = getComputedStyle(node);
+  if (Math.abs(dy) >= Math.abs(dx)) {
+    if (!/auto|scroll/.test(style.overflowY)) return false;
+    return dy > 0 ? node.scrollTop + node.clientHeight < node.scrollHeight - 1 : node.scrollTop > 0;
+  }
+  if (!/auto|scroll/.test(style.overflowX)) return false;
+  return dx > 0 ? node.scrollLeft + node.clientWidth < node.scrollWidth - 1 : node.scrollLeft > 0;
+}
+
+/**
+ * While the keyboard is open iOS lets a swipe pan the whole page whenever the touched pane cannot scroll further, and
+ * `keep_page_pinned` then pulls it back on every scroll event while the pan is still easing out, so the whole layout
+ * jumps and shakes (user 2026-12-04, #25420). Stop such a pan before it starts; panes that can still scroll keep it.
+ */
+let last_touch = null;
+function block_page_pan(event) {
+  const touch = event.touches.length === 1 ? event.touches[0] : null;
+  const previous = last_touch;
+  last_touch = touch && { x: touch.clientX, y: touch.clientY };
+  if (!touch || !previous || !event.cancelable) return;
+  if (!document.documentElement.style.getPropertyValue("--keyboard-viewport-height")) return;
+  const dx = previous.x - touch.clientX;
+  const dy = previous.y - touch.clientY;
+  if (!dx && !dy) return;
+  for (let node = event.target; node instanceof Element && node !== document.body; node = node.parentElement) {
+    if (scrolls_further(node, dx, dy)) return;
+  }
+  event.preventDefault();
+}
+document.addEventListener("touchstart", (event) => {
+  const touch = event.touches[0];
+  last_touch = event.touches.length === 1 ? { x: touch.clientX, y: touch.clientY } : null;
+}, { passive: true });
+document.addEventListener("touchmove", block_page_pan, { passive: false });
+
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount_workspace);
 else mount_workspace();

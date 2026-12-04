@@ -334,8 +334,61 @@ onMounted(async () => {
 
 // Suggestions shown here count as seen, so the sidebar dot lights again only for new ones.
 const review = computed(() => confirmed.value.review || { configured: false, enabled: false, at: "08:00" });
+// What MOSS looks at and what it may suggest. Each change shows at once and saves alone; a failure puts back only that field.
+const REVIEW_LENSES = [
+  { key: "friction", label: t("介入多的"), hint: t("停止、撤回、改派、👎多的房间") },
+  { key: "smooth", label: t("做得好的"), hint: t("一次派活就完成、你点了 👍 或直接采纳的房间") },
+  { key: "costly", label: t("花得多的"), hint: t("额度或耗时最高的任务") },
+  { key: "used_rules", label: t("用过经验的"), hint: t("派活时引用过经验的房间，看经验见效没有") },
+];
+const REVIEW_KINDS = [
+  { key: "rule", label: t("经验"), hint: t("提出给主持人的经验") },
+  { key: "workflow", label: t("工作流"), hint: t("重复三次以上的做法，起草成工作流") },
+];
+const ROOM_LISTS = [
+  { field: "pinned_rooms", label: t("指定的房间"), hint: t("下次复盘一定看，看过就清掉") },
+  { field: "exclude_rooms", label: t("不看的房间"), hint: t("复盘时跳过这些房间") },
+];
+const review_patch = ref({}), run_pending = ref(false);
+const review_view = computed(() => ({ kinds: { rule: true, workflow: true }, lenses: ["friction", "smooth"], exclude_rooms: [], pinned_rooms: [],
+  ...Object.fromEntries(["kinds", "lenses", "exclude_rooms", "pinned_rooms"].filter(key => review.value[key]).map(key => [key, review.value[key]])), ...review_patch.value }));
+const review_rooms = computed(() => (view.value.rooms || []).filter(room => !room.system_kind && !room.archived));
+async function save_review_fields(fields) {
+  review_patch.value = { ...review_patch.value, ...fields };
+  try { await bridge.manage_experience({ action: "review", mode: "set", ...fields }); }
+  catch (error) { bridge.notify("error", error.message); }
+  finally {
+    review_patch.value = Object.fromEntries(Object.entries(review_patch.value).filter(([key, value]) => fields[key] !== value));
+  }
+}
+const save_review_field = (field, value) => save_review_fields({ [field]: value });
+const toggle_lens = (key, on) => save_review_field("lenses", on ? [...review_view.value.lenses, key] : review_view.value.lenses.filter(item => item !== key));
+const toggle_kind = (key, on) => save_review_field("kinds", { ...review_view.value.kinds, [key]: on });
+// A room is either skipped or pinned for the next review, never both: choosing one takes it out of the other in the same write.
+function toggle_room(field, id, on) {
+  const other = field === "exclude_rooms" ? "pinned_rooms" : "exclude_rooms";
+  const fields = { [field]: on ? [...review_view.value[field], id] : review_view.value[field].filter(item => item !== id) };
+  if (on && review_view.value[other].includes(id)) fields[other] = review_view.value[other].filter(item => item !== id);
+  save_review_fields(fields);
+}
+const room_lists = ref({});
+async function run_review() {
+  run_pending.value = true;
+  try { await bridge.manage_experience({ action: "review", mode: "run" }); bridge.notify("info", t("已交给 MOSS，复盘完成后结果会出现在这里。")); }
+  catch (error) { bridge.notify("error", error.message); }
+  finally { setTimeout(() => { run_pending.value = false; }, 3000); }
+}
 // The time wheel edits "HH:MM" directly, the same wheel as a discussion's time limit.
 function pick_time(time) { if (time === at.value) return; at.value = time; time_edited.value = true; }
+// The time row is a big clock that opens the wheel in place; closing it saves once (nothing is saved while turning).
+const time_open = ref(false), time_picker = ref(null);
+function toggle_time() {
+  if (!time_open.value) { time_open.value = true; return; }
+  time_picker.value?.settle();
+  time_open.value = false;
+  if (time_edited.value && at.value !== review_at.value) save_review(true);
+}
+watch(review_open, open => { if (!open && time_open.value) toggle_time(); });
 // The schedule is saved with the display time zone; showing it via next_run keeps it right after the display zone changes.
 const review_at = computed(() => review.value.next_run ? format_clock_time(review.value.next_run, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : review.value.at);
 function open_review() { time_edited.value = false; at.value = review_at.value; review_open.value = true; refresh(); }
@@ -347,7 +400,12 @@ async function save_review(enabled) {
     time_edited.value = false;
     at.value = review_at.value;
   }
-  catch (error) { bridge.notify("error", error.message); }
+  catch (error) {
+    // Only this setting goes back; the reason shows in the corner.
+    time_edited.value = false;
+    at.value = review_at.value;
+    bridge.notify("error", error.message);
+  }
   finally { review_busy.value = null; }
 }
 const unseen = computed(() => confirmed.value.suggestions.filter(item => item.stage !== "intent" && !item.seen).map(item => item.id));
@@ -445,14 +503,16 @@ function save() {
         <div v-for="group in groups_waiting" :key="group.key" class="experience-group experience-waiting-group">
           <header class="experience-waiting-head" :class="{ 'is-moss': group.report || group.moss }">
             <UIcon :name="group.report || group.moss ? 'i-lucide-sparkles' : group.owner ? 'i-lucide-pencil-line' : 'i-lucide-messages-square'" class="experience-waiting-icon" />
-            <div class="experience-waiting-title">
-              <strong>{{ group.report ? t("{date} MOSS 复盘", { date: report_date(group.report) }) : group.moss ? t("MOSS 复盘") : group.owner ? t("你提交的经验") : t("来自房间") }}</strong>
-              <span v-if="group.report && !(report_open && report_shown === group.report)" class="experience-waiting-summary">{{ first_line(group.report.text) }}</span>
+            <button v-if="group.report" type="button" class="experience-waiting-title is-toggle" :aria-expanded="report_open && report_shown === group.report"
+              @click="report_open && report_shown === group.report ? (report_open = false) : open_report(group.report)">
+              <strong>{{ t("{date} MOSS 复盘", { date: report_date(group.report) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /></strong>
+              <span v-if="!(report_open && report_shown === group.report)" class="experience-waiting-summary">{{ first_line(group.report.text) }}</span>
+            </button>
+            <div v-else class="experience-waiting-title">
+              <strong>{{ group.moss ? t("MOSS 复盘") : group.owner ? t("你提交的经验") : t("来自房间") }}</strong>
             </div>
-            <div v-if="group.report" class="experience-waiting-tools">
-              <UButton size="xs" color="neutral" variant="ghost" :label="report_open && report_shown === group.report ? t('收起报告') : t('报告')" @click="report_open && report_shown === group.report ? (report_open = false) : open_report(group.report)" />
-              <UButton size="xs" color="neutral" variant="ghost" :label="t('MOSS 记录')" @click="follow_source(group.report.source)" />
-            </div>
+            <UButton v-if="group.report" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" class="experience-waiting-source"
+              :aria-label="t('MOSS 记录')" :title="t('MOSS 记录')" @click="follow_source(group.report.source)" />
             <p v-if="group.report && report_open && report_shown === group.report" class="experience-text experience-report-text">{{ group.report.text }}</p>
           </header>
           <p v-if="!group.rows.length" class="experience-waiting-none">{{ t("这次没有需要你确认的建议。") }}</p>
@@ -468,11 +528,29 @@ function save() {
                 <template v-else>{{ item.text }}</template>
                 <UIcon v-if="item.status !== 'conflict'" name="i-lucide-chevron-down" class="experience-admission-chevron" :class="{ 'is-up': admission_open(item) }" />
               </button>
-              <div class="experience-tags">
-                <span class="experience-tag" :class="{ 'is-busy': item.status === 'checking', 'is-warning': item.status === 'conflict', 'is-error': item.status === 'failed' && review.configured !== false }" role="status">
-                  <UIcon v-if="item.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
-                  {{ item.status === "checking" ? t("MOSS 检查中") : item.status === "conflict" ? t("和已有的一条冲突") : item.status === "failed" ? (review.configured === false ? t("未经检查 · 没有配置 MOSS") : t("检查失败：{reason}", { reason: admission_failure(item.admission.failure) })) : item.admission.proposal?.merge_into ? t("并入已有的一条") : item.status === "awaiting_confirmation" ? admission_operation(item.admission.operation) : experience_status(item.status) }}
-                </span>
+              <div class="experience-admission-foot">
+                <div class="experience-tags">
+                  <span class="experience-tag" :class="{ 'is-busy': item.status === 'checking', 'is-warning': item.status === 'conflict', 'is-error': item.status === 'failed' && review.configured !== false }" role="status"
+                    :title="item.status === 'failed' ? (review.configured === false ? t('没有配置 MOSS，未经检查') : admission_failure(item.admission.failure)) : undefined">
+                    <UIcon v-if="item.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
+                    {{ item.status === "checking" ? t("检查中") : item.status === "conflict" ? t("有冲突") : item.status === "failed" ? (review.configured === false ? t("未检查") : item.admission.failure === "timeout" ? t("检查超时") : item.admission.failure === "delivery" ? t("没送到 MOSS") : t("检查失败")) : item.admission.proposal?.merge_into ? t("并入已有的一条") : item.status === "awaiting_confirmation" ? admission_operation(item.admission.operation) : experience_status(item.status) }}
+                  </span>
+                </div>
+                <div class="experience-pending-tools">
+                <UButton v-if="item.status === 'checking'" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" :aria-label="t('打开 MOSS')" :title="t('打开 MOSS')" @click="bridge.open_steward()" />
+                <UButton v-else-if="item.status === 'awaiting_confirmation'" size="xs" variant="soft" :label="t('生效')" :loading="pending[item.id]" @click="decide(item.admission, 'confirm')" />
+                <UButton v-else-if="item.status === 'conflict'" size="xs" :variant="admission_open(item) ? 'ghost' : 'soft'" :color="admission_open(item) ? 'neutral' : undefined"
+                  :label="admission_open(item) ? t('收起') : t('处理')" @click="opened[item.id] = !admission_open(item)" />
+                <template v-else-if="item.status === 'failed'">
+                  <UButton v-if="item.admission.can_direct_enable && review.configured === false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('启用')" :title="t('没有配置 MOSS，未经检查直接启用')" @click="change('direct-enable', item.id)" />
+                  <UButton v-if="review.configured !== false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('重试')" @click="change('retry', item.id)" />
+                </template>
+                <UDropdownMenu v-if="['awaiting_confirmation', 'failed', 'conflict'].includes(item.status)" :items="[[
+                  ...(review.configured ? [{ label: t('和 MOSS 聊这条'), icon: 'i-lucide-message-circle', onSelect: () => bridge.chat_with_moss(item.text) }] : []),
+                  { label: t('不要了'), icon: 'i-lucide-x', onSelect: () => change('reject', item.id) }]]" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
+                  <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :aria-label="t('更多操作')" :title="t('更多操作')" />
+                </UDropdownMenu>
+              </div>
               </div>
               <div v-if="!['checking', 'failed'].includes(item.status) && admission_open(item)" class="experience-pending-detail">
                 <template v-if="item.status === 'awaiting_confirmation'">
@@ -495,9 +573,9 @@ function save() {
                     <small>{{ t("冲突在哪") }}</small><p>{{ conflict.scenario }}</p>
                   </template>
                   <div class="experience-actions">
-                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('两条都留，写清各管什么')" @click="separation[item.id] = item.admission.text" />
-                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('用新的替换旧的')" @click="decide(item.admission, 'resolve', 'replace')" />
-                    <UButton size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :label="t('不要新的')" @click="decide(item.admission, 'resolve', 'discard')" />
+                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('都保留')" :title="t('两条都留，写清各管什么')" @click="separation[item.id] = item.admission.text" />
+                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('替换')" :title="t('用新的替换旧的')" @click="decide(item.admission, 'resolve', 'replace')" />
+                    <UButton size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :label="t('放弃')" :title="t('不要新的')" @click="decide(item.admission, 'resolve', 'discard')" />
                   </div>
                   <form v-if="separation[item.id] !== undefined" class="experience-editor" @submit.prevent="decide(item.admission, 'resolve', 'separate')">
                     <label>{{ t("写清新旧条目各在什么情况下适用") }}<textarea v-model="separation[item.id]" class="experience-field" rows="3" maxlength="4000" required /></label>
@@ -513,21 +591,6 @@ function save() {
                   </li>
                 </ul>
               </div>
-            </div>
-            <div class="experience-pending-tools">
-              <UButton v-if="item.status === 'checking'" size="xs" color="neutral" variant="ghost" :label="t('打开 MOSS')" @click="bridge.open_steward()" />
-              <UButton v-else-if="item.status === 'awaiting_confirmation'" size="xs" variant="soft" :label="t('生效')" :loading="pending[item.id]" @click="decide(item.admission, 'confirm')" />
-              <UButton v-else-if="item.status === 'conflict'" size="xs" :variant="admission_open(item) ? 'ghost' : 'soft'" :color="admission_open(item) ? 'neutral' : undefined"
-                :label="admission_open(item) ? t('收起') : t('处理')" @click="opened[item.id] = !admission_open(item)" />
-              <template v-else-if="item.status === 'failed'">
-                <UButton v-if="item.admission.can_direct_enable && review.configured === false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('直接启用')" @click="change('direct-enable', item.id)" />
-                <UButton v-if="review.configured !== false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('重试')" @click="change('retry', item.id)" />
-              </template>
-              <UDropdownMenu v-if="['awaiting_confirmation', 'failed', 'conflict'].includes(item.status)" :items="[[
-                ...(review.configured ? [{ label: t('和 MOSS 聊这条'), icon: 'i-lucide-message-circle', onSelect: () => bridge.chat_with_moss(item.text) }] : []),
-                { label: t('不要了'), icon: 'i-lucide-x', onSelect: () => change('reject', item.id) }]]" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
-                <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :aria-label="t('更多操作')" :title="t('更多操作')" />
-              </UDropdownMenu>
             </div>
           </article>
           <article v-else :id="'experience-' + item.id" class="experience-pending"
@@ -567,8 +630,8 @@ function save() {
                     <UButton size="xs" color="neutral" variant="ghost" :label="t('取消')" @click="delete edits[item.id]" />
                   </template>
                   <template v-else-if="item.status !== 'refining'">
-                    <UButton v-if="!item.remove && item.kind !== 'workflow'" size="xs" color="neutral" variant="outline" :label="daily(item) ? t('改后应用') : t('改后采纳')" @click="edits[item.id] = item.text" />
-                    <UButton v-if="daily(item)" size="xs" color="neutral" variant="outline" :label="t('和 MOSS 继续聊')" @click="refine([item])" />
+                    <UButton v-if="!item.remove && item.kind !== 'workflow'" size="xs" color="neutral" variant="outline" :label="t('修改')" @click="edits[item.id] = item.text" />
+                    <UButton v-if="daily(item)" size="xs" color="neutral" variant="outline" :label="t('聊聊')" :title="t('和 MOSS 继续聊')" @click="refine([item])" />
                     <UButton size="xs" color="neutral" variant="outline" :label="daily(item) ? t('忽略') : t('拒绝')" :disabled="pending[item.id]" @click="change(daily(item) ? 'dismiss' : 'reject', item.id)" />
                   </template>
                 </div>
@@ -610,7 +673,7 @@ function save() {
           <div v-if="group.key === 'mine' && !data.entries.length && !draft" class="experience-group experience-empty-card is-first">
             <strong>{{ t("还没有经验") }}</strong>
             <p>{{ t("写下你希望主持人一直记住的做法，或者等 MOSS 复盘后提出来。") }}</p>
-            <UButton icon="i-lucide-plus" size="sm" variant="soft" :label="t('添加第一条')" @click="start()" />
+            <UButton icon="i-lucide-plus" size="sm" variant="soft" :label="t('添加')" @click="start()" />
           </div>
           <ul v-if="group.rows.length" class="experience-group">
             <li v-for="row in group.rows" :id="'experience-' + row.id" :key="row.id" class="experience-row" :class="{ 'is-off': !row.enabled, 'is-highlighted': highlighted === row.id }" tabindex="-1">
@@ -637,7 +700,7 @@ function save() {
                     <li v-for="from in entry_sources(row)" :key="from.room_id + ':' + from.message_id" class="experience-source-row">
                       <button type="button" class="experience-link" @click="follow_source(from)">{{ t("{room} #{id}", { room: room_name(from.room_id), id: from.message_id }) }}</button>
                       <span v-if="from.excerpt" class="experience-source-excerpt">{{ from.excerpt }}</span>
-                      <UButton size="xs" color="neutral" variant="ghost" :label="t('撤掉这处依据')" :disabled="pending[row.id] || active_draft(row)" @click="change('revoke-source', row.id, { room_id: from.room_id, message_id: from.message_id })" />
+                      <UButton size="xs" color="neutral" variant="ghost" :label="t('撤掉')" :title="t('撤掉这处依据')" :disabled="pending[row.id] || active_draft(row)" @click="change('revoke-source', row.id, { room_id: from.room_id, message_id: from.message_id })" />
                     </li>
                   </ul>
                 </div>
@@ -664,7 +727,9 @@ function save() {
         <template v-else>
           <p class="experience-meta">{{ t("现在按条交给主持人。") }}</p>
           <ul class="experience-organized-fallback">
-            <li v-for="row in data.entries.filter(item => item.enabled)" :key="row.id" class="experience-text">{{ row.text }}</li>
+            <template v-for="row in data.entries.filter(item => item.enabled)" :key="row.id">
+              <li v-for="(line, index) in bullet_lines(row.text) || [row.text]" :key="index" class="experience-text">{{ line }}</li>
+            </template>
           </ul>
         </template>
       </section>
@@ -710,13 +775,61 @@ function save() {
     </template>
     <USlideover v-model:open="review_open" :title="t('每日复盘')">
       <template #body>
-        <div class="experience-editor">
-          <p>{{ t("每天由 MOSS 复盘你介入较多的房间，建议放到这里待你确认。") }}</p>
-          <USwitch :label="t('每日复盘')" :model-value="review_busy ?? review.enabled" :disabled="!review.configured || review_busy !== null" @update:model-value="save_review" />
-          <LimitPicker :clock="at || '08:00'" :clock-label="t('时间')" :disabled="!review.configured || review_busy !== null" @update:clock="pick_time" />
-          <p class="experience-meta">{{ t("按显示时区 {zone}", { zone: display_timezone() }) }}</p>
-          <UButton size="sm" :label="t('保存')" :disabled="!review.enabled || review_busy !== null || !at || at === review_at" @click="save_review(true)" />
-          <p v-if="!review.configured">{{ t("请先配置 MOSS。") }}</p>
+        <div class="review-settings" :class="{ 'is-off': !review.configured || !(review_busy ?? review.enabled), 'is-unconfigured': !review.configured }">
+          <div class="review-group">
+            <div v-if="review.configured" class="review-row">
+              <span>{{ t("每日复盘") }}</span>
+              <USwitch :model-value="review_busy ?? review.enabled" :disabled="review_busy !== null" :aria-label="t('每日复盘')" @update:model-value="save_review" />
+            </div>
+            <div v-else class="review-row">
+              <span>{{ t("先配置 MOSS") }}</span>
+              <UButton size="sm" variant="soft" :label="t('配置')" @click="setup_moss" />
+            </div>
+          </div>
+          <h3 class="review-group-title review-dim">{{ t("何时") }}</h3>
+          <div class="review-group review-dim">
+            <div class="review-row">
+              <span>{{ t("时间") }}</span>
+              <button type="button" class="review-time" :class="{ 'is-open': time_open }" :aria-expanded="time_open" @click="toggle_time">{{ at || review_at }}</button>
+            </div>
+            <div v-if="time_open" class="review-wheel">
+              <LimitPicker ref="time_picker" inline :clock="at || '08:00'" :clock-label="t('时间')" @update:clock="pick_time" />
+            </div>
+          </div>
+          <p class="review-foot review-dim">{{ display_timezone() }}<template v-if="last_report"> · {{ t("上次 {when}", { when: short_time(last_report.created_at) }) }}</template></p>
+          <h3 class="review-group-title review-ready">{{ t("看什么") }}</h3>
+          <div class="review-group review-ready">
+            <div v-for="lens in REVIEW_LENSES" :key="lens.key" class="review-row" :title="lens.hint">
+              <span>{{ lens.label }}</span>
+              <USwitch :model-value="review_view.lenses.includes(lens.key)" :aria-label="lens.label"
+                :disabled="review_view.lenses.length === 1 && review_view.lenses.includes(lens.key)" @update:model-value="toggle_lens(lens.key, $event)" />
+            </div>
+            <template v-for="list in ROOM_LISTS" :key="list.field">
+              <div class="review-row">
+                <span>{{ list.label }}</span>
+                <button type="button" class="review-value" :aria-expanded="Boolean(room_lists[list.field])" :title="list.hint" @click="room_lists[list.field] = !room_lists[list.field]">
+                  {{ t("{count} 个", { count: review_view[list.field].length }) }}<UIcon name="i-lucide-chevron-right" :class="{ 'is-open': room_lists[list.field] }" />
+                </button>
+              </div>
+              <ul v-if="room_lists[list.field]" class="review-rooms">
+                <li v-if="!review_rooms.length" class="experience-meta">{{ t("还没有房间。") }}</li>
+                <li v-for="room in review_rooms" :key="room.id">
+                  <UCheckbox :model-value="review_view[list.field].includes(room.id)" :label="room.title || room.id" @update:model-value="toggle_room(list.field, room.id, $event)" />
+                </li>
+              </ul>
+            </template>
+          </div>
+          <h3 class="review-group-title review-ready">{{ t("提什么") }}</h3>
+          <div class="review-group review-ready">
+            <div v-for="kind in REVIEW_KINDS" :key="kind.key" class="review-row" :title="kind.hint">
+              <span>{{ kind.label }}</span>
+              <USwitch :model-value="review_view.kinds[kind.key]" :aria-label="kind.label"
+                :disabled="review_view.kinds[kind.key] && Object.values(review_view.kinds).filter(Boolean).length === 1" @update:model-value="toggle_kind(kind.key, $event)" />
+            </div>
+          </div>
+          <div class="review-group review-ready">
+            <button type="button" class="review-row review-run" :disabled="run_pending" :title="t('现在跑一次，不占今天的定时')" @click="run_review">{{ run_pending ? t("已交给 MOSS") : t("立即复盘") }}</button>
+          </div>
         </div>
       </template>
     </USlideover>
@@ -739,6 +852,22 @@ function save() {
 .experience-moss-dot { position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border: 2px solid var(--ui-bg); border-radius: 50%; background: var(--ui-success); }
 .experience-moss-dot.is-off { background: var(--ui-text-dimmed); }
 .experience-moss-dot.is-busy { background: var(--channel-accent); animation: experience-breathe 1.6s ease-in-out infinite; }
+.review-settings { display: grid; gap: 8px; }
+.review-group { overflow: hidden; border: 1px solid var(--ui-border-muted); border-radius: 12px; background: color-mix(in srgb, var(--ui-text) 3%, transparent); }
+.review-group + .review-group-title { margin-top: 8px; }
+.review-group-title { margin: 8px 14px 0; color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }
+.review-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 0 14px; font-size: 14px; }
+.review-row + .review-row { border-top: 1px solid var(--ui-border-muted); }
+.review-time { padding: 2px 10px; border-radius: 8px; background: color-mix(in srgb, var(--ui-text) 8%, transparent); color: var(--ui-text-highlighted); font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.review-time.is-open { color: var(--channel-accent); }
+.review-wheel { padding: 0 14px 10px; border-top: 1px solid var(--ui-border-muted); }
+.review-foot { margin: 0 14px; color: var(--ui-text-dimmed); font-size: 12px; }
+.review-settings.is-off .review-dim, .review-settings.is-unconfigured .review-ready { opacity: .4; pointer-events: none; }
+.review-value { display: inline-flex; align-items: center; gap: 4px; color: var(--ui-text-muted); font-size: 14px; }
+.review-value .is-open { transform: rotate(90deg); }
+.review-rooms { display: grid; gap: 6px; max-height: 240px; margin: 0; padding: 10px 14px; overflow-y: auto; border-top: 1px solid var(--ui-border-muted); list-style: none; }
+.review-run { justify-content: center; width: 100%; color: var(--channel-accent); font-weight: 600; }
+.review-run:disabled { color: var(--ui-text-muted); }
 .experience-moss-dot.is-warning { background: var(--ui-warning); }
 @keyframes experience-breathe { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .experience-moss-dot.is-busy { animation: none; } }
@@ -828,7 +957,6 @@ function save() {
 .experience-waiting-title { flex: 1; display: grid; gap: 2px; min-width: 0; }
 .experience-waiting-title strong { flex-shrink: 0; font-size: 13px; font-weight: 600; }
 .experience-waiting-summary { display: -webkit-box; min-width: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.experience-waiting-tools { display: flex; gap: 2px; }
 .experience-waiting-none { margin: 0; padding: 12px 16px; border-top: 1px solid var(--ui-border-muted); color: var(--ui-text-muted); font-size: 13px; }
 .experience-pending { display: grid; grid-template-columns: 20px 24px minmax(0, 1fr) auto; align-items: start; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--ui-border-muted); border-left: 3px solid transparent; transition: border-color .3s; }
 .experience-pending.is-highlighted { border-left-color: var(--channel-accent); }
@@ -850,7 +978,7 @@ function save() {
 .experience-tag.is-busy, .experience-tag.is-accent { background: color-mix(in srgb, var(--channel-accent) 14%, transparent); color: var(--channel-accent); }
 .experience-tag.is-warning { color: var(--ui-warning); }
 .experience-tag.is-effective { color: var(--ui-success); }
-.experience-admission { grid-template-columns: 24px minmax(0, 1fr) auto; }
+.experience-admission { grid-template-columns: 24px minmax(0, 1fr); }
 .experience-admission-line { position: relative; display: block; overflow: hidden; padding-right: 20px; text-align: left; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 1.6; }
 .experience-admission-chevron { position: absolute; inset: 4px 0 auto auto; color: var(--ui-text-muted); }
 .experience-admission-line > .is-up { transform: rotate(180deg); }
@@ -863,6 +991,14 @@ function save() {
 .experience-pending-detail > small { color: var(--ui-text-dimmed); font-size: 11px; }
 .experience-pending-detail > p { margin: 0 0 6px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
 .experience-pending-tools { display: flex; align-items: center; gap: 2px; }
+.experience-admission-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
+.experience-admission-foot > .experience-tags { min-width: 0; }
+.experience-admission-line { -webkit-tap-highlight-color: transparent; }
+.experience-waiting-title.is-toggle { text-align: left; -webkit-tap-highlight-color: transparent; }
+.experience-waiting-title strong { display: inline-flex; align-items: center; gap: 4px; }
+.experience-waiting-chevron { width: 14px; height: 14px; color: var(--ui-text-muted); transition: transform .15s; }
+.experience-waiting-chevron.is-up { transform: rotate(180deg); }
+.experience-waiting-source { align-self: flex-start; }
 .experience-placeholder { visibility: hidden; }
 /* Shown only while suggestions are chosen: a floating bar at the bottom of the view; the page gains as much room below,
    so the last suggestion is never hidden under it. */
@@ -884,8 +1020,6 @@ function save() {
   .experience-pending { grid-template-columns: 20px 24px minmax(0, 1fr); }
   .experience-pending-tools { grid-column: 3; }
   .experience-admission { grid-template-columns: 24px minmax(0, 1fr); }
-  .experience-admission > .experience-pending-tools { grid-column: 2; }
-  .experience-admission > .experience-pending-tools:empty { display: none; }
   .experience-batch { border-radius: 14px; }
   .experience-main-action { min-height: 30px; padding-inline: 12px; }
 }

@@ -17,7 +17,9 @@ import { computed, onBeforeUnmount, reactive, watch } from "vue";
 // count: what the first wheel counts; discussions count rounds, a goal counts its automatic wake-ups.
 // clock: a time of day "HH:MM" instead of limits, with hour and minute wheels (daily schedules).
 const props = defineProps({ rounds: { type: Number, default: 3 }, minutes: { type: Number, default: 0 }, append: Boolean,
-  count: { type: Object, default: () => ROUND_COUNT }, clock: { type: String, default: null }, clockLabel: { type: String, default: "" }, disabled: Boolean });
+  count: { type: Object, default: () => ROUND_COUNT }, clock: { type: String, default: null }, clockLabel: { type: String, default: "" }, disabled: Boolean,
+  // inline: show the clock wheels in place, without the field heading, trigger or popover (the parent decides when).
+  inline: Boolean });
 const count_text = props.count || ROUND_COUNT;
 const emit = defineEmits(["update:rounds", "update:minutes", "update:clock"]);
 const clock_mode = props.clock != null;
@@ -327,7 +329,29 @@ defineExpose({ settle });
 </script>
 
 <template>
-  <div class="limit-picker" :class="{ 'is-append': append || clock_mode }" role="group" :aria-label="clock_mode ? fields[2].label : append ? t('追加轮数') : count.group">
+  <div v-if="inline" class="limit-editor is-inline" role="group" :aria-label="fields[2].label">
+    <div class="limit-columns">
+    <div v-for="wheel in field_wheels(fields[2])" :key="wheel.key" class="limit-track" :class="{ 'is-editing': wheel.editing }"
+        @keydown="keydown(wheel, $event)" @wheel.prevent="scroll(wheel, $event)"
+        @pointerdown="grab(wheel, $event)" @pointermove="drag(wheel, $event)"
+        @pointerup="release(wheel, $event)" @pointercancel="release(wheel, $event)" @lostpointercapture="release(wheel, $event)">
+      <div class="limit-wheel" role="spinbutton" tabindex="0" :aria-label="t('滚轮选择{label}', { label: wheel.label })"
+        :aria-valuemin="wheel.min" :aria-valuemax="wheel.max" :aria-valuenow="wheel.selected" :aria-valuetext="`${wheel.selected} ${wheel.unit}`">
+        <div class="limit-selection" aria-hidden="true"></div>
+        <div class="limit-wheel-rows" aria-hidden="true">
+          <span v-for="row in rows(wheel)" :key="row.index" class="limit-wheel-row" :class="{ 'is-current': row.index === nearest(wheel), 'is-moving': row.moving }" :style="row.style">{{ wheel.pad ? two_digits(row.index) : row.index }}</span>
+        </div>
+      </div>
+      <div class="limit-exact-value">
+        <input type="number" inputmode="numeric" :min="wheel.min" :max="wheel.max" step="1" :value="wheel.draft"
+          :aria-label="t('输入{label}（{unit}）', { label: wheel.label, unit: wheel.unit })" @focus="begin_edit(wheel, $event)" @input="wheel.draft = $event.target.value"
+          @blur="finish_edit(wheel)" @keydown.enter.stop.prevent="finish_edit(wheel)">
+        <span aria-hidden="true">{{ wheel.unit }}</span>
+      </div>
+    </div>
+    </div>
+  </div>
+  <div v-else class="limit-picker" :class="{ 'is-append': append || clock_mode }" role="group" :aria-label="clock_mode ? fields[2].label : append ? t('追加轮数') : count.group">
     <div v-for="field in shown" :key="field.key" class="limit-field">
       <div class="limit-field-heading">
         <label :for="`limit-trigger-${field.key}`">{{ field_label(field) }}</label>
@@ -394,6 +418,7 @@ defineExpose({ settle });
 :global(.limit-popover-content) { width: max(170px, var(--reka-popover-trigger-width)); max-width: calc(100vw - 24px); z-index: 60; border: 1px solid var(--ui-border); border-radius: 9px; background: var(--ui-bg); box-shadow: var(--channel-shadow-float); animation: none !important; }
 :global(.limit-duration-content) { width: max(240px, var(--reka-popover-trigger-width)); }
 .limit-editor { padding: 10px; }
+.limit-editor.is-inline { padding: 4px 0 0; }
 .limit-columns { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; }
 .limit-editor-heading { display: flex; align-items: center; justify-content: space-between; color: var(--ui-text-muted); font-size: 11px; }
 .limit-close { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 4px; }

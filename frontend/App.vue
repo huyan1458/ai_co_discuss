@@ -111,7 +111,6 @@ function show_undo({ detail }) {
   // One line like the other notices: the actions sit beside the text instead of on a row of their own.
   toast.add({ ...NOTICE_LEVELS.info, icon: "i-lucide-archive", ...NOTICE_EVENTS, ui: NOTICE_UI, id: toast_id, title: detail.message,
     orientation: "horizontal", duration: detail.duration, actions: [
-      { label: t("查看"), color: "neutral", variant: "soft", size: "xs", onClick: () => detail.view?.() },
       { label: t("撤销"), color: "neutral", variant: "solid", size: "xs", onClick: () => settle_undo(detail.id, false) },
     ], "onUpdate:open": (open) => {
       if (open) return;

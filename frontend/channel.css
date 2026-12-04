@@ -986,6 +986,9 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-empty-orb > canvas { max-width: 100%; max-height: 100%; }
 .channel-empty h2 { color: #f1f3f7; font-size: 23px; line-height: 35px; font-weight: 650; }
 .channel-empty p { color: #a9b1c0; font-size: 14px; margin: 9px 0 22px; }
+.channel-empty h2 + .workflow-quick-start { margin-top: 22px; }
+/* A blank room keeps to the left half of the column, in line with the topic card, leaving the rest empty (user #25386). */
+.channel-empty:not(.is-moss) > * { max-width: 50%; }
 /* MOSS at work breathes; reduced motion or effects uses a green corner dot instead (#15610). */
 .moss-avatar.is-running { animation: moss-breathe 2s ease-in-out infinite; }
 @keyframes moss-breathe { 50% { opacity: .5; transform: scale(.92); } }
@@ -999,11 +1002,14 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-empty.is-moss p { max-width: 30em; }
 /* A phone shows the empty state as a short note right under the topic card, not a large heading floating mid-screen. */
 @media (max-width: 700px) {
-  .channel-empty { flex: none; min-height: 0; justify-content: flex-start; padding: 20px 16px 16px; }
+  /* Half the column is too narrow on a phone; the workflow list shows one row instead, so the blank room fills about half the screen. */
+  .channel-empty { flex: none; min-height: 0; justify-content: flex-start; padding: 20px 16px 16px; --quick-start-cards: 56px; }
   .channel-empty > [class*="icon"], .channel-empty > .channel-empty-orb { font-size: 22px; margin-bottom: 8px; }
   .channel-empty > .channel-empty-orb { width: 22px; height: 22px; }
   .channel-empty h2 { font-size: 18px; line-height: 27px; }
   .channel-empty p { font-size: 13px; line-height: 21px; margin: 6px 0 12px; }
+  .channel-empty h2 + .workflow-quick-start { margin-top: 12px; }
+  .channel-empty:not(.is-moss) > * { max-width: none; }
 }
 .channel-files-unset { min-height: 100%; display: flex; align-items: center; justify-content: center; color: var(--ui-text-muted); font-size: 14px; }
 /* The placeholder rows line up with the card text, and the cover spans the transcript down under the composer, so no
@@ -2127,9 +2133,9 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   /* On a phone the figures (置信度, 耗时) start their own line under the decision instead of wrapping mid-phrase. */
   .channel-schedule-text > small:first-of-type { margin-left: 0; }
   .channel-schedule-text > small:first-of-type::before { content: "\A"; white-space: pre; }
-  .channel-routing-slot { min-height: 54px; }
-  .channel-routing-slot .channel-schedule-text { display: block; min-height: 36px; }
-  .channel-routing-slot.is-analysing .channel-schedule-text { display: flex; }
+  /* Only the decided card has a second line (the figures); "正在分析" stays one line high. */
+  .channel-routing-slot:not(.is-analysing) { min-height: 54px; }
+  .channel-routing-slot:not(.is-analysing) .channel-schedule-text { display: block; min-height: 36px; }
   .channel-routing-label { display: block; }
   .channel-routing-stats { display: flex; align-items: center; height: 18px; }
   .channel-routing-stats > small:first-child { margin-left: 0; }

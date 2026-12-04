@@ -1,27 +1,31 @@
 /**
  * Workflow categories (#24780, #24787, #25158): one fixed, single-level list kept in the main SKILL.md's `metadata.category`.
- * A missing or unknown value shows under 其他 and is kept as written until the user picks another category.
+ * A missing or unknown value shows under 未分类 and is kept as written until the user picks another category.
+ * A project workflow belongs to one project, so it is not sorted by category: it shows under 项目 (user #25439).
  * The 工作流 page's list, the editor, the new-room panel and the blank room all group by this one list.
  */
 import { t } from "./i18n.js";
 import { workflow_key } from "./workflow-library.js";
 
 export const OTHER_CATEGORY = "other";
-const CATEGORY_IDS = ["development", "entertainment", "office", "business", "design-2d", "design-3d", "video", "writing", OTHER_CATEGORY];
+export const PROJECT_CATEGORY = "project";
+// Work comes first, entertainment last (user #25434); 未分类 only collects old values and stays at the end.
+const CATEGORY_IDS = [PROJECT_CATEGORY, "development", "office", "business", "design-2d", "design-3d", "video", "writing", "entertainment", OTHER_CATEGORY];
 
 /**
  * The categories in display order, each `{ id, label }` in the page's language (#25158). `order` is the order saved from
  * the 工作流 page (`create_preferences.workflow_category_order`); categories it leaves out follow in the default order.
  */
 export function workflow_categories(order = []) {
-  const labels = { development: t("开发"), entertainment: t("娱乐"), office: t("办公"), business: t("商业"), "design-2d": t("二维设计"),
-    "design-3d": t("三维设计"), video: t("剪辑"), writing: t("创作"), other: t("其他") };
+  const labels = { project: t("项目"), development: t("开发"), entertainment: t("娱乐"), office: t("办公"), business: t("商业"), "design-2d": t("二维设计"),
+    "design-3d": t("三维设计"), video: t("剪辑"), writing: t("创作"), other: t("未分类") };
   const saved = (Array.isArray(order) ? order : []).filter((id) => CATEGORY_IDS.includes(id));
   return [...new Set([...saved, ...CATEGORY_IDS])].map((id) => ({ id, label: labels[id] }));
 }
 
-/** The category a workflow shows under: its own when known, else 其他. */
+/** The category a workflow shows under: 项目 for a project workflow, its own when known, else 未分类. */
 export function category_of(item) {
+  if (item?.scope === PROJECT_CATEGORY) return PROJECT_CATEGORY;
   const value = typeof item?.category === "string" ? item.category.trim() : "";
   return CATEGORY_IDS.includes(value) ? value : OTHER_CATEGORY;
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { applicable_text, change_experience, change_managed_experience, experiences } from '../runner/host_experience.mjs';
 import { room_text, room_payload } from '../runner/room_text.mjs';
-import { EXPERIENCE_REVIEW_DUTY, occurrence, proactive_settings, scheduled_review_status, steward_proactive_tick } from '../runner/steward_proactive.mjs';
+import { EXPERIENCE_REVIEW_DUTY, occurrence, proactive_settings, read_review_context, review_context, review_preferences, review_records, select_review_rooms, scheduled_review_status, steward_proactive_tick } from '../runner/steward_proactive.mjs';
 
 test('room-owned reasons carry source templates while replies and truncated text retain original content', () => {
   const reason = room_text('投递失败：{detail}', { detail: 'external error 原文' });
@@ -8746,7 +8746,8 @@ function daily_review_fixture(t) {
   const config = { room: 'moss-test' };
   const tick = (clock, options = {}) => steward_proactive_tick(home, config, proactive_settings({ duties: [duty, ...(options.duties || [])] }),
     { now: new Date(clock), send: async (_, batch) => { sent.push(batch); return { message: { id: sent.length } }; },
-      skip: async (_, slot) => skipped.push(slot), log: () => {}, ...options });
+      skip: async (_, slot) => skipped.push(slot), log: () => {},
+      prepare: async (_, entry, reports, now) => ({ ...review_context(entry, reports, now), rooms: [] }), ...options });
   return { home, duty, tick, sent, skipped };
 }
 
@@ -8940,4 +8941,75 @@ test('CodeBuddy edit hook refuses writes that reach outside the writable directo
   symlinkSync(protected_directory, join(project, 'settings'), 'junction');
   assert.match(refusal(event(join(project, 'settings', 'new.txt')), [project], [protected_directory]), /受保护/);
   assert.equal(refusal(event(join(project, 'new.txt')), [project], [protected_directory]), '');
+});
+
+test('MOSS review preferences merge only supplied fields and reject empty selections', () => {
+  const defaults = review_preferences();
+  assert.deepEqual(defaults, { kinds: { rule: true, workflow: true }, lenses: ['friction', 'smooth'], exclude_rooms: [], pinned_rooms: [] });
+  const saved = review_preferences(defaults, { kinds: { rule: false }, exclude_rooms: ['room_a', 'room_a'] });
+  const updated = review_preferences(saved, { lenses: ['smooth'] });
+  assert.deepEqual(updated, { kinds: { rule: false, workflow: true }, lenses: ['smooth'], exclude_rooms: ['room_a'], pinned_rooms: [] });
+  for (const input of [{ kinds: { workflow: false } }, { lenses: [] }, { lenses: ['other'] }, { exclude_rooms: ['a/b'] }])
+    assert.throws(() => review_preferences(updated, input));
+});
+
+test('MOSS review window starts at the last successful report, with a seven-day cap and room exclusions', () => {
+  const clock = new Date('2026-12-04T12:00:00Z');
+  const completed = created_at => ({ created_at, source: { kind: 'moss', cited: 'scheduled', manual: true } });
+  const pref = { exclude_rooms: ['excluded'] };
+  const ignored = { created_at: '2026-12-04T11:00:00Z', source: { kind: 'host', cited: 'user' } };
+  const context = (rows = []) => review_context(pref, [ignored, ...rows], clock);
+  assert.equal(context().from, '2026-12-03T12:00:00.000Z');
+  assert.equal(context([completed('2026-10-01T00:00:00Z')]).from, '2026-11-27T12:00:00.000Z');
+  const current = context([completed('2026-12-02T20:00:00Z')]);
+  assert.equal(current.from, '2026-12-02T20:00:00.000Z');
+  const rows = [
+    { room_id: 'kept', started_at: current.from },
+    { room_id: 'excluded', created_at: '2026-12-03T20:00:00Z' },
+    { room_id: 'old', created_at: '2026-12-01T12:00:00Z' },
+    { room_id: 'future', created_at: '2026-12-04T12:00:01Z' },
+  ];
+  assert.deepEqual(review_records(rows, current), [rows[0]]);
+});
+
+test('MOSS daily review freezes policy and time across retries of a single scheduled submission', async t => {
+  const { duty, tick, sent } = daily_review_fixture(t);
+  duty.text = 'Review';
+  duty.lenses = ['friction'];
+  const failed = [];
+  await tick('2026-12-03T00:00:00Z', { send: async (_, batch) => { failed.push(batch); throw new Error('Lost receipt'); } });
+  duty.lenses = ['smooth'];
+  await tick('2026-12-03T00:15:00Z');
+  assert.equal(sent[0].id, failed[0].id);
+  assert.equal(sent[0].text, failed[0].text);
+  const context = read_review_context({ texts: { text: { params: { events: sent[0].text } } } });
+  assert.deepEqual(context.lenses, ['friction']);
+  assert.equal(context.to, '2026-12-03T00:00:00.000Z');
+});
+
+test('MOSS review room selection is deterministic, deduplicates across lenses and reserves pins outside the limit', () => {
+  const now = new Date('2026-12-04T12:00:00Z');
+  const context = review_context({ lenses: ['used_rules', 'costly', 'friction', 'smooth'],
+    exclude_rooms: ['excluded'], pinned_rooms: ['manual'] }, [], now);
+  const rooms = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'excluded'];
+  const chains = rooms.map((room_id, index) => ({ room_id, chain_id: index + 1, started_at: context.from, ended: true,
+    dispatch_messages: 1, user_interventions: { stop: room_id === 'a' ? 20 : 0 },
+    tokens: room_id === 'c' ? { with_usage: 1, normal: { input: 400, output: 200 } } : null }));
+  const dispatches = rooms.map((room_id, index) => ({ room_id, chain_id: index + 1, created_at: context.to,
+    feedback: { rating: room_id === 'b' ? 'good' : room_id === 'excluded' ? 'bad' : null },
+    experience_id: ['a', 'd'].includes(room_id) ? 'rule-1' : null,
+    members: [{ request_status: 'completed', retried: room_id === 'g', attempts: [
+      { execution_id: index + 10, elapsed_seconds: room_id === 'f' ? 500 : 5 },
+    ] }] }));
+  const selected = select_review_rooms(context, chains, dispatches);
+  assert.equal(selected.length, 7);
+  assert.equal(selected[0].pinned, true);
+  assert.deepEqual(selected.slice(0, 5).map(row => row.room_id), ['manual', 'a', 'b', 'c', 'd']);
+  assert.deepEqual(selected[1].lenses, ['friction', 'used_rules']);
+  assert.equal(selected[3].max_tokens, 600);
+  assert.ok(selected.some(row => row.room_id === 'f'));
+  assert.deepEqual(select_review_rooms(context, chains.slice().reverse(), dispatches.slice().reverse()), selected);
+  const rules_only = select_review_rooms({ ...context, lenses: ['used_rules'] }, chains, dispatches);
+  assert.deepEqual(rules_only.map(row => row.room_id), ['manual', 'a', 'd']);
+  assert.deepEqual(rules_only[1].lenses, ['used_rules']);
 });

@@ -74,11 +74,29 @@ function replace_entry(state, current, replacement) {
   return replacement;
 }
 
+function review_details(rooms, tokens) {
+  const unknown = t('未知');
+  const labels = { friction: t('介入多的'), smooth: t('做得好的'), costly: t('花得多的'), used_rules: t('用过经验的') };
+  const lines = rooms.map(row => {
+    const reasons = [...(row.pinned ? [t('指定房间')] : []), ...row.lenses.map(lens => labels[lens])].join(' / ');
+    return '- ' + t('{room}（{reasons}）：抽样任务最高 {tokens} Token，累计执行耗时最高 {seconds} 秒。', {
+      room: row.room_id, reasons, tokens: row.max_tokens ?? unknown, seconds: row.max_elapsed_seconds ?? unknown,
+    });
+  });
+  return [t('本次选入房间'), ...(lines.length ? lines : [t('没有入选房间。')]),
+    t('本次复盘使用 Token：{tokens}。', { tokens: tokens ?? unknown })].join('\n');
+}
+
 /** A review's conclusion. A daily review's suggestions already name it (`review_id`, set by the runner when MOSS pushed them). */
 function record_review(state, input, source) {
   if (!source?.message_id || !source.room_id) throw new Error(t('建议须引用本房间的用户消息或派活记录。'));
-  const reviews = (state.reviews || []).filter(item => item.source.room_id !== source.room_id || item.source.message_id !== source.message_id);
-  state.reviews = [...reviews, { source, text: checked_text(input.text), created_at: now() }].slice(-HISTORY);
+  const matches = item => item.source.room_id === source.room_id && item.source.message_id === source.message_id;
+  const review = (state.reviews || []).find(matches);
+  const reviews = (state.reviews || []).filter(item => !matches(item));
+  const { review_rooms: rooms, review_tokens, ...location } = source;
+  const text = checked_text(input.text) + (rooms ? '\n\n' + review_details(rooms, review_tokens) : '');
+  state.reviews = [...reviews, { source: location, text, ...(rooms ? { rooms, review_tokens } : {}),
+    created_at: review?.created_at || now() }].slice(-HISTORY);
 }
 
 /** The owner's answer to one suggestion, or the program marking a background request as failed. */

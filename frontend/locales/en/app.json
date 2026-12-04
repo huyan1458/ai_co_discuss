@@ -132,9 +132,7 @@
   "等待 {value1} 回答 · {value2}": "Waiting for {value1} to answer · {value2}",
   "等待主持人安排下一步": "Waiting for the host to arrange the next step",
   "尚未开始发言": "No one has spoken yet",
-  "正在读取消息…": "Loading messages…",
   "讨论已结束，尚未产生发言记录。": "Discussion ended with no messages recorded.",
-  "写下任务并点名成员。程序唤醒由本机服务交付；手动成员需在原会话触发。": "Write a task and mention members. The local service wakes automatic members. Trigger manual members in their own sessions.",
   "{value1} 主持 · {value2} 更新 · 整理至 #{value3}": "Hosted by {value1} · Updated {value2} · Compiled through #{value3}",
   "{value1} 主持 · 尚未发布简报": "Hosted by {value1} · No brief published yet",
   "主持人尚未更新结论、共识、歧义与下一步意图。": "The host has not updated conclusions, consensus, ambiguities or next steps yet.",
@@ -920,5 +918,9 @@
   "主持策略未保存：{value1}": "Host strategy not saved: {value1}",
   "个人策略未保存：{value1}": "Personal strategies not saved: {value1}",
   "旁观席已换成 {name}，没有撤下；已刷新为最新状态。": "The observer seat has changed to {name}, so nobody was removed; refreshed to the latest state.",
-  "旁观席已经撤下；已刷新为最新状态。": "The observer seat is already empty; refreshed to the latest state."
+  "旁观席已经撤下；已刷新为最新状态。": "The observer seat is already empty; refreshed to the latest state.",
+  "「{title}」会在下次复盘时一定看。": "MOSS will look at “{title}” in the next review.",
+  "已把「{title}」移出下次复盘。": "Removed “{title}” from the next review.",
+  "移出下次复盘": "Remove from next review",
+  "加入下次复盘": "Add to next review"
 }

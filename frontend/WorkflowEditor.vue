@@ -10,7 +10,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import SkillFiles from "./SkillFiles.vue";
 import { use_workflow_library } from "./workflow-library.js";
-import { category_of, workflow_categories } from "./workflow-categories.js";
+import { OTHER_CATEGORY, PROJECT_CATEGORY, category_of, workflow_categories } from "./workflow-categories.js";
 import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
 
@@ -33,9 +33,12 @@ const commands = computed(() => props.sub ? [] : workflow.value.commands || []);
 const replaced = computed(() => !props.saved && !props.sub && (view.value.launch.workflows || []).find((item) => item.id === workflow.value.id));
 const rendered = computed(() => editing.value ? "" : window.discuss_markdown.render_markdown(workflow.value.skill || ""));
 
-// The main flow's category (#24780): an unknown value shows as 其他 and is kept until the user picks another one here.
-const categories = computed(() => workflow_categories(view.value.launch?.create_preferences?.workflow_category_order));
-const category = computed(() => category_of(workflow.value));
+// The main flow's category (#24780): an unknown value shows as 未分类 and is kept until the user picks another one here.
+// A project workflow is not sorted by category (#25439): it shows 项目, greyed; 未分类 is offered only while it is the value.
+const project_scoped = computed(() => library.saved_scope.value === PROJECT_CATEGORY);
+const category = computed(() => project_scoped.value ? PROJECT_CATEGORY : category_of(workflow.value));
+const categories = computed(() => workflow_categories(view.value.launch?.create_preferences?.workflow_category_order)
+  .filter((item) => item.id === category.value || ![PROJECT_CATEGORY, OTHER_CATEGORY].includes(item.id)));
 
 const SKILL_FILE = "SKILL.md";
 // The panel's place in the shared file view (SkillFiles): SKILL.md first.
@@ -147,7 +150,7 @@ watch([source, () => workflow.value.skill], () => nextTick(fit_source));
       </label>
       <label v-if="!sub" class="workflow-skill-description">
         <span>{{ t('分类') }} <small>{{ t('工作流页和选择工作流时按它分组') }}</small></span>
-        <select :value="category" :disabled="readonly" @change="workflow.category = $event.target.value">
+        <select :value="category" :disabled="readonly || project_scoped" :title="project_scoped ? t('项目工作流归在“项目”下，不分类') : undefined" @change="workflow.category = $event.target.value">
           <option v-for="item in categories" :key="item.id" :value="item.id">{{ item.label }}</option>
         </select>
       </label>

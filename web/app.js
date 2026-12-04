@@ -2095,7 +2095,7 @@ function archive_undo_window(id, title) {
     let settled = false;
     const settle = keep => { if (!settled) { settled = true; resolve(keep); } };
     document.dispatchEvent(new CustomEvent("discuss:undo", { detail: { id: `archive:${id}`, message: t('已存档「{value1}」', { value1: title }),
-      duration: ARCHIVE_UNDO_MS, view: () => execute_view_action("room", id), settle } }));
+      duration: ARCHIVE_UNDO_MS, settle } }));
   });
 }
 
@@ -2331,12 +2331,11 @@ function progress_speaker(room) {
   return room.round_groups?.length || room.answered_turns || turn?.status === "answered" ? t('等待主持人安排下一步') : t('尚未开始发言');
 }
 
-/** Explain an empty transcript using the room's actual progression state. */
+/** Explain an empty transcript only once it has ended; an open room shows no hint, so the creating placeholder, loading
+ * and the empty room share one layout (user #25378). */
 function empty_discussion_message(room) {
-  // A room opened for the first time has no transcript until the site answers; it is not an empty discussion.
-  if (state.messages_loading) return t('正在读取消息…');
-  if (room.archived || room.phase === 'concluded') return t('讨论已结束，尚未产生发言记录。');
-  return t('写下任务并点名成员。程序唤醒由本机服务交付；手动成员需在原会话触发。');
+  if (state.messages_loading) return '';
+  return room.archived || room.phase === 'concluded' ? t('讨论已结束，尚未产生发言记录。') : '';
 }
 
 /** Keep a saved brief's evidence cutoff visible next to the live assignment status. */

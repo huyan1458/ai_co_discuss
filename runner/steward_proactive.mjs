@@ -131,6 +131,168 @@ function zoned_fields(date, zone) {
 }
 
 const DAY_MS = 24 * 60 * 60_000;
+const REVIEW_LOOKBACK_MS = 7 * DAY_MS;
+const REVIEW_KINDS = ['rule', 'workflow'];
+const DEFAULT_REVIEW_LENSES = ['friction', 'smooth'];
+const REVIEW_LENSES = [...DEFAULT_REVIEW_LENSES, 'costly', 'used_rules'];
+const REVIEW_ROOM_LIMIT = 6;
+const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const REVIEW_CONTEXT_MARKER = '\n\nreview_context: ';
+
+/** Merge a partial owner patch without weakening either required selection. */
+export function review_preferences(saved = {}, input = {}) {
+  const fail = () => { throw new Error(t('复盘至少选择一种建议类型和一种查看角度，排除项须为房间编号。')); };
+  if (Object.hasOwn(input, 'kinds') && (!input.kinds || Array.isArray(input.kinds) || typeof input.kinds !== 'object' ||
+      Object.entries(input.kinds).some(([key, val]) => !REVIEW_KINDS.includes(key) || typeof val !== 'boolean'))) fail();
+  const kinds = { rule: true, workflow: true, ...saved.kinds, ...input.kinds };
+  const lenses = Object.hasOwn(input, 'lenses') ? input.lenses : saved.lenses ?? DEFAULT_REVIEW_LENSES;
+  const excluded = Object.hasOwn(input, 'exclude_rooms') ? input.exclude_rooms : saved.exclude_rooms ?? [];
+  const pinned = Object.hasOwn(input, 'pinned_rooms') ? input.pinned_rooms : saved.pinned_rooms ?? [];
+  if (!REVIEW_KINDS.some(key => kinds[key]) || !Array.isArray(lenses) || !lenses.length ||
+      lenses.some(key => !REVIEW_LENSES.includes(key)) || !Array.isArray(excluded) ||
+      excluded.some(id => typeof id !== 'string' || !ROOM_ID.test(id)) || !Array.isArray(pinned) ||
+      pinned.some(id => typeof id !== 'string' || !ROOM_ID.test(id))) fail();
+  if (pinned.some(id => excluded.includes(id))) throw new Error(t('同一个房间不能同时排除和指定复盘。'));
+  return { kinds, lenses: [...new Set(lenses)], exclude_rooms: [...new Set(excluded)], pinned_rooms: [...new Set(pinned)] };
+}
+
+/** Freeze the evidence window when the trigger is created, using only records from successful reviews. */
+export function review_context(duty, reviews, now = new Date(), manual = false) {
+  const end = +now;
+  const recorded = reviews.filter(row => row.source?.kind === 'moss' && row.source?.cited === 'scheduled')
+    .map(row => Date.parse(row.created_at)).filter(date => date <= end);
+  const start = recorded.length ? Math.max(end - REVIEW_LOOKBACK_MS, ...recorded) : end - DAY_MS;
+  return { ...review_preferences(duty), from: new Date(start).toISOString(), to: now.toISOString(), manual };
+}
+
+export function review_records(records, context) {
+  const after = Date.parse(context.from), through = Date.parse(context.to), excluded = new Set(context.exclude_rooms);
+  const selected = context.rooms ? new Set(context.rooms.map(row => row.room_id)) : null;
+  return records.filter(row => {
+    const at = Date.parse(row.created_at || row.started_at);
+    return !excluded.has(row.room_id) && (!selected || selected.has(row.room_id)) && at >= after && at <= through;
+  });
+}
+
+const metric_order = (...keys) => (a, b) => keys.reduce((order, key) =>
+  order || (b[key] ?? -1) - (a[key] ?? -1), 0) || (a.room_id < b.room_id ? -1 : a.room_id > b.room_id ? 1 : 0);
+
+const empty_review_metrics = room_id => ({ room_id, interventions: 0, downvotes: 0, upvotes: 0, clean_chains: 0,
+  max_tokens: null, max_elapsed_seconds: null, rule_dispatches: 0, rule_ids: [] });
+
+function review_metrics(chains, dispatches) {
+  const rooms = new Map(), by_chain = new Map();
+  const room = id => {
+    if (!rooms.has(id)) rooms.set(id, empty_review_metrics(id));
+    return rooms.get(id);
+  };
+  for (const record of dispatches) {
+    const row = room(record.room_id);
+    if (record.feedback?.rating === 'bad') row.downvotes++;
+    if (record.feedback?.rating === 'good') row.upvotes++;
+    if (record.invalidation_reasons?.includes('host_withdraw') && !record.redirect_message_id) row.interventions++;
+    if (record.experience_id) {
+      row.rule_dispatches++;
+      if (!row.rule_ids.includes(record.experience_id)) row.rule_ids.push(record.experience_id);
+    }
+    const key = record.room_id + ':' + record.chain_id;
+    if (!by_chain.has(key)) by_chain.set(key, []);
+    by_chain.get(key).push(...(record.members || []));
+  }
+  for (const chain of chains) {
+    const row = room(chain.room_id), events = chain.user_interventions || {};
+    const interventions = ['stop', 'retract', 'rewind', 'redirect'].reduce((sum, key) => sum + (events[key] || 0), 0);
+    row.interventions += interventions;
+    const members = by_chain.get(chain.room_id + ':' + chain.chain_id) || [];
+    if (chain.ended && !chain.unhandled_failure && !chain.retried && chain.dispatch_messages === 1 && !interventions && members.length &&
+        members.every(member => member.request_status === 'completed' && !member.retried && !member.invalidation_reasons?.length))
+      row.clean_chains++;
+    const attempts = new Map(members.flatMap(member => member.attempts || []).map(attempt => [attempt.execution_id, attempt]));
+    const elapsed = [...attempts.values()].map(attempt => attempt.elapsed_seconds).filter(Number.isFinite);
+    if (elapsed.length) row.max_elapsed_seconds = Math.max(row.max_elapsed_seconds ?? 0, elapsed.reduce((sum, seconds) => sum + seconds, 0));
+    if (chain.tokens?.with_usage) {
+      const tokens = Object.values(chain.tokens).filter(value => value && typeof value === 'object')
+        .reduce((sum, usage) => sum + (usage.input || 0) + (usage.output || 0), 0);
+      row.max_tokens = Math.max(row.max_tokens ?? 0, tokens);
+    }
+  }
+  return rooms;
+}
+
+function review_rankings(rows) {
+  const tokens = rows.filter(row => row.max_tokens !== null).sort(metric_order('max_tokens', 'max_elapsed_seconds'));
+  const time = rows.filter(row => row.max_elapsed_seconds !== null).sort(metric_order('max_elapsed_seconds', 'max_tokens'));
+  return {
+    friction: rows.filter(row => row.interventions || row.downvotes).sort((a, b) =>
+      b.interventions + b.downvotes - a.interventions - a.downvotes || metric_order('interventions')(a, b)),
+    smooth: rows.filter(row => row.upvotes || row.clean_chains).sort(metric_order('upvotes', 'clean_chains')),
+    costly: [...new Set(Array.from({ length: Math.max(tokens.length, time.length) }, (_, index) => [tokens[index], time[index]])
+      .flat().filter(Boolean))],
+    used_rules: rows.filter(row => row.rule_dispatches).sort(metric_order('rule_dispatches')),
+  };
+}
+
+/** Deterministic, round-robin selection, with pinned rooms outside the ordinary limit. */
+export function select_review_rooms(context, chains, dispatches) {
+  const rooms = review_metrics(review_records(chains, context), review_records(dispatches, context));
+  const ranks = review_rankings([...rooms.values()]);
+  const enabled = REVIEW_LENSES.filter(lens => context.lenses.includes(lens));
+  const pins = context.pinned_rooms || [];
+  const queues = enabled.map(lens => ({ lens, rows: ranks[lens].filter(row => !pins.includes(row.room_id)) }));
+  const picked = new Map(pins.map(id => [id, new Set()]));
+  while (picked.size < REVIEW_ROOM_LIMIT + pins.length && queues.some(queue => queue.rows.length)) {
+    for (const { lens, rows } of queues) {
+      while (rows.length && picked.has(rows[0].room_id)) picked.get(rows.shift().room_id).add(lens);
+      if (rows.length && picked.size < REVIEW_ROOM_LIMIT + pins.length) picked.set(rows.shift().room_id, new Set([lens]));
+    }
+  }
+  return [...picked].map(([room_id, reasons]) => {
+    const row = rooms.get(room_id) || empty_review_metrics(room_id);
+    return { ...row, rule_ids: (row.rule_ids || []).slice().sort(), pinned: pins.includes(room_id),
+      lenses: enabled.filter(lens => reasons.has(lens)) };
+  });
+}
+
+async function dispatch_pages(config, context, view) {
+  const records = [], token = config.members?.[config.host]?.token || Object.values(config.members || {})[0]?.token;
+  let after = 0;
+  do {
+    const params = new URLSearchParams({ view, after: String(after), from: context.from, to: context.to });
+    const response = await site_fetch(`${config.site}/api/dispatches?${params}`, {
+      headers: { 'X-Discussion-Token': token }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+    const page = await response.json();
+    records.push(...review_records(page.records, context));
+    after = page.next_after;
+  } while (after != null);
+  return records;
+}
+
+export async function prepare_review_context(config, duty, reports, now, manual = false) {
+  const context = review_context(duty, reports, now, manual);
+  const [chains, dispatches] = await Promise.all(['chains', 'messages'].map(view => dispatch_pages(config, context, view)));
+  return { ...context, rooms: select_review_rooms(context, chains, dispatches), pin_tokens: duty.pin_tokens || {} };
+}
+
+function review_text(duty, context) { return duty.text + REVIEW_CONTEXT_MARKER + JSON.stringify(context); }
+
+export function read_review_context(message) {
+  const text = message?.texts?.text?.params?.events;
+  const split = typeof text === 'string' ? text.lastIndexOf(REVIEW_CONTEXT_MARKER) : -1;
+  if (split < 0) return null;
+  try {
+    const context = JSON.parse(text.slice(split + REVIEW_CONTEXT_MARKER.length));
+    if (!Number.isFinite(Date.parse(context.from)) || !(Date.parse(context.from) <= Date.parse(context.to))) return null;
+    return { ...review_preferences({}, context), from: context.from, to: context.to, manual: context.manual === true,
+      ...(Array.isArray(context.rooms) ? { rooms: context.rooms, pin_tokens: context.pin_tokens || {} } : {}) };
+  } catch { return null; }
+}
+
+function account_reports(home) {
+  const path = join(home, 'launch-settings.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).host_experience?.reviews || [] : [];
+}
 const wall_ms = ({ year, month, day, hour, minute }) => Date.UTC(year, month - 1, day, hour, minute);
 
 /** Resolve a wall time, using the earlier instant in a fold and moving forward by the gap when absent. */
@@ -190,14 +352,15 @@ export function scheduled_review_status(home, duty, reports = [], now = new Date
 
 /** Show run status alongside stored duties without persisting derived fields in settings. */
 export function scheduled_duties(home, settings, now = new Date()) {
-  if (!settings.duties.some(duty => duty.schedule)) return settings;
+  const duties = settings.duties.filter(duty => !duty.disabled);
+  if (!duties.some(duty => duty.schedule)) return { ...settings, duties };
   const runs = scheduled_runs(home);
-  return { ...settings, duties: settings.duties.map(duty => duty.schedule ? { ...duty,
+  return { ...settings, duties: duties.map(duty => duty.schedule ? { ...duty,
     last_run: runs[duty.id]?.last_run, skipped_at: runs[duty.id]?.skipped_at, next_run: (duty.id === EXPERIENCE_REVIEW_DUTY ? next_review(duty, now, runs[duty.id] || {}) : occurrence(duty.schedule, now, 1)).toISOString() } : duty) };
 }
 
 /** Only the daily review can catch up outside the ordinary grace window. Persist its stable date before sending. */
-async function run_review(path, state, duty, { config, now, send, log }) {
+async function run_review(path, state, duty, { config, now, send, log, home, prepare }) {
   const due = occurrence(duty.schedule, now, -1);
   const date = review_day(due, duty), changed_at = duty.schedule_changed_at || duty.created_at;
   if (changed_at && date < review_day(changed_at, duty)) return;
@@ -210,15 +373,19 @@ async function run_review(path, state, duty, { config, now, send, log }) {
   const key = pending && !previous.pending_date ? scheduled_for : date;
   const result = { scheduled_for, at: now.toISOString(), room_id: config.room };
   const row = { ...previous, pending: scheduled_for, pending_date: pending ? previous.pending_date : date };
+  if (!pending) delete row.pending_text;
   state.scheduled[duty.id] = row;
-  atomic_json(path, state);
   try {
-    const receipt = await send(config, { duty, slot: scheduled_for, id: duty.id + '-' + key });
+    row.pending_text ??= pending && !previous.pending_date ? duty.text :
+      review_text(duty, await prepare(config, duty, account_reports(home), now));
+    atomic_json(path, state);
+    const receipt = await send(config, { duty, text: row.pending_text, slot: scheduled_for, id: duty.id + '-' + key });
     if (receipt.message?.id) {
       Object.assign(row, { last_run: scheduled_for, last_run_date: date,
         last_result: { ...result, status: 'sent', reason: null, message_id: receipt.message.id } });
       delete row.pending;
       delete row.pending_date;
+      delete row.pending_text;
     } else {
       row.last_result = { ...result, status: 'failed', reason: 'missing_receipt' };
     }
@@ -231,10 +398,10 @@ async function run_review(path, state, duty, { config, now, send, log }) {
   atomic_json(path, state);
 }
 
-async function run_scheduled(path, state, duties, { config, now, send, skip, log }) {
-  for (const duty of duties.filter(item => item.schedule)) {
+async function run_scheduled(path, state, duties, { config, now, send, skip, log, home, prepare }) {
+  for (const duty of duties.filter(item => item.schedule && !item.disabled)) {
     if (duty.id === EXPERIENCE_REVIEW_DUTY) {
-      await run_review(path, state, duty, { config, now, send, log });
+      await run_review(path, state, duty, { config, now, send, log, home, prepare });
       continue;
     }
     const due = occurrence(duty.schedule, now, -1);
@@ -261,7 +428,7 @@ async function run_scheduled(path, state, duties, { config, now, send, skip, log
 async function send_trigger(config, batch) {
   if (batch.duty) {
     const deliver = batch.duty.id === EXPERIENCE_REVIEW_DUTY ? (scheduled_report_channel(config.api_home) ? 'channel' : 'window') : batch.duty.deliver;
-    const result = await api(config, '/messages', { author: '用户', text: batch.duty.text,
+    const result = await api(config, '/messages', { author: '用户', text: batch.text ?? batch.duty.text,
     steward_scheduled: true, duty_id: batch.duty.id, deliver, submission_id: 'scheduled-' + batch.id });
     const actual_delivery = result.message?.texts?.text?.params?.deliver ?? deliver;
     if (actual_delivery === 'channel' && result.message?.id) route_scheduled_report(config.api_home, config, 'scheduled-' + batch.id, result.message.id);
@@ -272,13 +439,20 @@ async function send_trigger(config, batch) {
   return api(config, '/messages', { author: '用户', text, steward_proactive: true, submission_id: `steward-proactive-${batch.id}` });
 }
 
+export async function run_experience_review_now(config, duty, reviews) {
+  const context = await prepare_review_context(config, duty, reviews, new Date(), true);
+  const result = await send_trigger(config, { duty, text: review_text(duty, context), id: duty.id + '-manual-' + randomUUID() });
+  const { pin_tokens: _tokens, ...public_context } = context;
+  return { message_id: result.message?.id ?? null, room_id: config.room, ...public_context };
+}
+
 /** Sample the local site once for all rooms. Persist before sending so a lost receipt never wakes MOSS twice. */
-export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, skip = (room, occurrence) => api(room, '/steward-schedule-skip', occurrence), log = console.error, current = () => settings } = {}) {
+export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, skip = (room, occurrence) => api(room, '/steward-schedule-skip', occurrence), log = console.error, prepare = prepare_review_context, current = () => settings } = {}) {
   const path = join(home, 'steward-proactive.json');
   const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
   const state = saved?.room === config?.room && saved ? saved : { room: config?.room, events: {}, scheduled: saved?.scheduled || {} };
   const snapshot = JSON.stringify(saved);
-  if (config) await run_scheduled(path, state, current().duties, { config, now, send, skip, log });
+  if (config) await run_scheduled(path, state, current().duties, { config, now, send, skip, log, home, prepare });
   const eligible = value => value.enabled && value.duties.some(item => !item.schedule);
   if (!config || !eligible(settings)) {
     if (!saved) return;

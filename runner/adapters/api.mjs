@@ -130,7 +130,7 @@ function role_tools(context) {
     // With Pi's own tools (a writable member) its read/edit/write/bash replace our file tools and registered commands.
     ...repo_tools(context), ...project_tools(context), ...web_tools(context), ...image_tools(context.image)];
   if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据、提交建议，或先读取待入库草稿再回交本次检查结果。'),
-    { action: TEXT, room_id: TEXT, message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
+    { action: TEXT, room_id: TEXT, message_id: NUMBER, review_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
       attempt: TEXT, entries_revision: TEXT, outcome: TEXT, merge_into: TEXT,
       sections: { type: 'object', properties: { requirements: { type: 'array', items: TEXT }, delegation: { type: 'array', items: TEXT }, progress: { type: 'array', items: TEXT } } },
       conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, scenario: TEXT } } },

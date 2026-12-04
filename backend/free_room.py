@@ -4694,6 +4694,10 @@ def execution_detail(connection, row):
     tag_group_requests(connection, row["room_id"], requests)
     detail = public_execution(row)
     kind = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (row["room_id"],)).fetchone()
+    if kind and kind["system_kind"] == "steward":
+        usage = connection.execute("SELECT input,output FROM execution_usage WHERE execution_id=?", (row["id"],)).fetchone()
+        if usage:
+            detail["usage"] = dict(usage)
     if kind and kind["system_kind"] in ("steward", "steward_private"):
         roots = relay_execution_roots(connection, row["room_id"], row["member_id"], row["id"])
         if any(root["window_read"] for root in roots):

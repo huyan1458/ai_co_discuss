@@ -4684,6 +4684,70 @@ test('experience admission delivers through MOSS and binds results to the active
   await assert.rejects(moss_experience(f.home, access, result));
 });
 
+test('daily experience review merges paired configuration, refuses excluded evidence, and runs manually without consuming the schedule', async t => {
+  const f = await fixture(t);
+  const { experience_review, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli', skills: [] });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
+  const paired = spawnSync(process.execPath, [join(ROOT, 'runner', 'discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
+    input: JSON.stringify({ experience: { action: 'review', mode: 'set', kinds: { workflow: false }, lenses: ['smooth'], exclude_rooms: ['private-room'], pinned_rooms: ['pinned-a', 'pinned-b'] } }),
+    env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, encoding: 'utf8',
+  });
+  assert.equal(paired.status, 0, paired.stderr);
+  assert.deepEqual(JSON.parse(paired.stdout).host_experience.review.kinds, { rule: true, workflow: false });
+  await assert.rejects(experience_review(f.home, { mode: 'set', kinds: { rule: false } }));
+  const before = (await experience_review(f.home, { mode: 'on', at: '04:00', timezone: 'Asia/Shanghai' })).review;
+  assert.deepEqual([before.lenses, before.exclude_rooms], [['smooth'], ['private-room']]);
+  const disabled = (await experience_review(f.home, { mode: 'off' })).review;
+  assert.deepEqual([disabled.enabled, disabled.at, disabled.timezone, disabled.kinds.workflow], [false, '04:00', 'Asia/Shanghai', false]);
+  await assert.rejects(experience_review(f.home, { mode: 'set', pinned_rooms: ['private-room'] }), /同时排除|both excluded/);
+  const after = await experience_review(f.home, { mode: 'run' });
+  assert.deepEqual(after.review, disabled);
+  assert.deepEqual([after.manual_run.room_id, after.manual_run.manual], [room_id, true]);
+  const moss = load_config(read_registry(f.home)[0]), access = join(f.directory, 'review.access.json');
+  const room = await api(moss, '');
+  const host = room.free.members.find(member => member.name === room.host);
+  const run = await api(moss, '/executions', { member_id: host.id, client_id: randomUUID() });
+  writeFileSync(access, JSON.stringify({ site: f.site, room: room_id, token: moss.members[host.name].token, execution_id: run.id }));
+  const { message_id, room_id: _, ...context } = after.manual_run;
+  await assert.rejects(moss_experience(f.home, access, { action: 'data', review_id: message_id + 1 }));
+  const data = await moss_experience(f.home, access, { action: 'data', review_id: message_id });
+  assert.deepEqual(data.review_context, context);
+  await assert.rejects(moss_experience(f.home, access, { action: 'propose', kind: 'workflow', room_id: 'ok', message_id: 1 }), /未启用|disabled/);
+  await assert.rejects(moss_experience(f.home, access, { action: 'propose', room_id: 'private-room', message_id: 1 }), /已排除|excluded/);
+  await assert.rejects(moss_experience(f.home, access, { action: 'propose', room_id: 'ok', message_id: 1,
+    extra_sources: [{ room_id: 'private-room', message_id: 2 }] }), /已排除|excluded/);
+  assert.deepEqual(context.rooms.map(row => row.room_id), ['pinned-a', 'pinned-b']);
+  await experience_review(f.home, { mode: 'set', pinned_rooms: ['pinned-b', 'pinned-c'] });
+  const db = new DatabaseSync(join(f.directory, 'site.sqlite3'));
+  try {
+    db.prepare('INSERT INTO execution_usage (execution_id,room_id,member_id,input,cache_read,cache_write,output) VALUES (?,?,?,?,?,?,?)')
+      .run(run.id, room_id, host.id, 8, 0, 0, 2);
+  } finally { db.close(); }
+  await moss_experience(f.home, access, { action: 'record', room_id, message_id, text: 'Manual review complete.' });
+  const saved = await experience_review(f.home, { mode: 'status' });
+  assert.equal(saved.reviews.at(-1).source.manual, true);
+  assert.deepEqual(saved.reviews.at(-1).rooms, context.rooms);
+  assert.match(saved.reviews.at(-1).text, /pinned-a/);
+  assert.equal(saved.reviews.at(-1).review_tokens, 10);
+  assert.deepEqual(saved.review.pinned_rooms, ['pinned-c']);
+  assert.equal(saved.review.last_result, null);
+  const next = await experience_review(f.home, { mode: 'run' });
+  assert.equal(Date.parse(next.manual_run.from), Date.parse(saved.reviews.at(-1).created_at));
+  assert.notEqual(next.manual_run.message_id, message_id);
+  const cli = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience', 'review',
+    'set', '--rule', 'off', '--workflow', 'on', '--lenses', 'costly,used_rules', '--exclude-rooms=', '--pin-rooms', 'pinned-d'], {
+    env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, encoding: 'utf8',
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  const changed = JSON.parse(cli.stdout).review;
+  assert.deepEqual(changed.kinds, { rule: false, workflow: true });
+  assert.deepEqual(changed.exclude_rooms, []);
+  assert.deepEqual(changed.lenses, ['costly', 'used_rules']);
+  assert.deepEqual(changed.pinned_rooms, ['pinned-d']);
+});
+
 test('daily experience review shares the MOSS duty and validates cross-room sources and limits', async t => {
   const f = await fixture(t);
   const { experience_review, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
@@ -4718,7 +4782,8 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
   assert.equal((await steward_command(f.home, 'steward', {}, f.options)).configured, false);
   assert.deepEqual((await steward_command(f.home, 'steward-duty', { action: 'list' })).duties, []);
   assert.deepEqual((await moss_experience(f.home, access, { action: 'data' })).review,
-    { configured: false, enabled: false, at: '08:00', last_result: null });
+    { configured: false, enabled: false, at: '08:00', last_result: null,
+      kinds: { rule: true, workflow: true }, lenses: ['friction', 'smooth'], exclude_rooms: [], pinned_rooms: [] });
   const { config_path } = await launch_discussion(f.home, { ...f.input,
     room: { title: 'Review source', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
   const config = load_config(config_path);
@@ -4742,8 +4807,16 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
   await assert.rejects(moss_experience(f.home, access, { ...input, excerpt: 'Invented' }));
   await assert.rejects(moss_experience(f.home, access, { ...input, text: 'x'.repeat(301) }));
   await moss_experience(f.home, access, { ...input, action: 'record', text: 'No change needed' });
-  for (let count = 0; count < 10; count++) await moss_experience(f.home, access, input);
-  await assert.rejects(moss_experience(f.home, access, input));
+  const evidence = text => api(config, '/messages', { author: '用户', text, submission_id: randomUUID() }).then(result => result.message.id);
+  const extra_sources = [{ room_id: config.room, message_id: await evidence('Second observation') }];
+  await assert.rejects(moss_experience(f.home, access, input), /2 处|2 distinct/);
+  await assert.rejects(moss_experience(f.home, access, { ...input, extra_sources: [{ room_id: config.room, message_id: message.id }] }),
+    /2 处|2 distinct/);
+  await assert.rejects(moss_experience(f.home, access, { ...input, kind: 'workflow', workflow: 'draft', extra_sources }), /3 处|3 distinct/);
+  extra_sources.push({ room_id: config.room, message_id: await evidence('Third observation') });
+  await moss_experience(f.home, access, { ...input, kind: 'workflow', workflow: 'draft', extra_sources });
+  for (let count = 0; count < 9; count++) await moss_experience(f.home, access, { ...input, extra_sources });
+  await assert.rejects(moss_experience(f.home, access, { ...input, extra_sources }));
   const state = launch_settings(f.home).host_experience;
   assert.equal(state.suggestions.length, 10);
   assert.equal(state.suggestions[0].source.kind, 'moss');

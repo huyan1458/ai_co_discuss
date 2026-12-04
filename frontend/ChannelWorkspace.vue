@@ -324,7 +324,7 @@ const project_directories = computed((previous) => {
   return previous?.length === next.length && next.every((directory, index) => Object.is(directory, previous[index])) ? previous : next;
 });
 /** Room tools keep their positions; files shows a hint until a project directory is saved. */
-// On a share page only 消息 and 执行 hold the room; the other tabs open sample pages and are shown dimmed (user 2026-11-22).
+// MOSS windows leave out 执行, other rooms 调度. On a share page only 消息 and 执行 hold the room; the other tabs open sample pages and are shown dimmed (user 2026-11-22).
 const tabs = computed(() => [
   { value: "discussion", label: t("消息"), icon: "i-lucide-messages-square" },
   { value: "private", label: t("私聊"), icon: "i-lucide-message-square", ui: { linkLeadingIcon: "is-private-icon" } },
@@ -333,7 +333,8 @@ const tabs = computed(() => [
   { value: "overview", label: t("房间"), icon: "i-lucide-sliders-horizontal" },
   // The file page's transfers still going show as a count on its tab, so they are seen from the other tabs too.
   { value: "files", label: t("文件"), icon: "i-lucide-files", title: project_directory.value || "", ...(active_transfers() ? { badge: active_transfers() } : {}) },
-].map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
+].filter((item) => item.value !== (steward_room.value ? "timeline" : "scheduler"))
+  .map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
 const creating_tabs = computed(() => tabs.value.map((item) => ({ ...item, disabled: item.value !== "discussion" })));
 /** The workflow library belongs to this computer, not a room, so it is not a room tab: the sidebar's 工作流 row opens its
  * page in the middle in place of the room (with no room selected too), first the list, then a chosen workflow's canvas. */
@@ -399,6 +400,8 @@ onMounted(() => { workflow_library.inputs.zip = workflow_zip.value; workflow_lib
 const MERGED_TABS = { context: "discussion", history: "discussion", access: "overview", workflows: "discussion" };
 const free_room = computed(() => !["active", "paused"].includes(room.value?.session?.status));
 watch(() => MERGED_TABS[view.value.tab], (merged) => { if (merged) act("tab", merged); }, { immediate: true });
+// MOSS windows have no 执行 tab and other rooms no 调度 tab (user #25354, #25356); a hidden tab still open falls back to 消息.
+watch(() => room.value && view.value.tab === (steward_room.value ? "timeline" : "scheduler"), (hidden) => { if (hidden) act("tab", "discussion"); }, { immediate: true });
 // A room shows the brief bar only while a discussion is running or paused; afterwards the rail opens the consensus dialog.
 const show_brief = computed(() => !!room.value && (!free_room.value || ["active", "paused"].includes(room.value.session?.status)));
 watch([show_brief, () => room.value?.id, () => view.value.tab], () => { brief_collapsed.value = true; });
@@ -944,7 +947,6 @@ function resize_nav_by_key(event) {
         <div class="channel-empty">
           <LoadingOrb state="working" :size="64" class="channel-empty-orb" aria-hidden="true" />
           <h2>{{ creating_preview.title }}</h2>
-          <p>{{ t("正在创建房间…") }}</p>
           <WorkflowQuickStart v-if="creating_preview.quick_start" :items="creating_workflows" disabled />
         </div></div>
         <div class="channel-composer-dock"><div class="channel-composer-column has-composer-rail">
