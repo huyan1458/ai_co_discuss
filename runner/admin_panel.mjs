@@ -29,7 +29,7 @@ import { speech_key_ref } from './tts.mjs';
 import { STT_PROVIDERS, TTS_PROVIDERS } from './tts_providers.mjs';
 import { ensure_tunnel, stop_tunnel, start_tunnel_setup, tunnel_setup_state, tunnel_status } from './hosting_tunnel.mjs';
 import { pairing_origins, update_pairing_origins, RELAY_REGIONS } from './device_auth.mjs';
-import { machine_links, save_machine_links } from './remote_launch.mjs';
+import { discard_machine_links, machine_links, readable_machine_links, save_machine_links, set_aside_machine_links } from './remote_launch.mjs';
 import { network_report } from './network_log.mjs';
 import { read_relay_health, request_relay_reconnect } from './relay_health.mjs';
 import { instance_recovery } from './instance_recovery.mjs';
@@ -1289,20 +1289,24 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     // A start is reported only once the instance serves as the account is set (protected or not).
     if (method === 'POST' && action === 'start') { await recovery.manage(name, action, () => op.start_verified(data, name)); return { ok: true }; }
     if (method === 'POST' && action === 'stop') { await recovery.manage(name, action, () => op.run_instance(data, name, action)); return { ok: true }; }
-    // Its identity file is sealed for whichever Windows user wrote it: it goes before that user changes, and is made
-    // again for the new one by the next reconcile (#5660).
+    // Its identity file is sealed for whichever Windows user wrote it: the external entry is taken down before that user
+    // changes and made again for the new one by the next reconcile (#5660); what else the file holds is handed over.
     // Taken down first and for real: a failure stops the change, or the new user could never open what is left (#5666).
     if (method === 'POST' && action === 'os-user') await change_external(data, name, false);
     if (method === 'POST' && action === 'os-user' && extra === 'remove') {
       set_instance_wanted(data, name, false);
+      const links = take_account_links(data, name, op.account_env);
       op.remove_os_user(data, name);
+      place_account_links(data, name, links, false, op.account_env);
       grant_admin_storage(data, name, false);
       after_change();
       return { ok: true };
     }
     if (method === 'POST' && action === 'os-user') {
+      const links = readable_machine_links(instance_home(data, name));
       const result = op.create_os_user(data, name, account_home(data, name), { project_data_root: read_accounts(data)[name].project_data_root });
       op.use_shared_programs(data, name);
+      place_account_links(data, name, links, true, op.account_env);
       after_change();
       return result;
     }
@@ -1799,13 +1803,44 @@ function write_direct_accounts(data, mapping) {
   write_settings(join(data, DIRECT_ACCOUNTS_FILE), mapping);
 }
 
+/**
+ * Read an account's identity file as its own Windows user, which is about to go; null when it holds none that user can
+ * open, or the user cannot run (what is left is set aside when the owner next needs the file).
+ */
+function take_account_links(data, name, run_env) {
+  try { return run_env(data, name, 'links-export', { home: instance_home(data, name) }).links || null; }
+  catch (error) { process.stderr.write(`${error.message}
+`); return null; }
+}
+
+/**
+ * Hand an account's identity file to the Windows user that runs it from now on: the file opens only for the user who
+ * sealed it, so it is sealed again for the new one, or removed when it holds no binding. Null leaves the file as it is.
+ */
+function place_account_links(data, name, links, own_user, run_env) {
+  if (!links) return;
+  const home = instance_home(data, name);
+  if (!Object.keys(links.sites || {}).length && !links.direct) return discard_machine_links(home);
+  if (own_user) run_env(data, name, 'links-adopt', { home, links });
+  else save_machine_links(home, links);
+}
+
 /** Create or remove an account's direct identity, as its own Windows user when it has one (the identity is sealed for it). */
 async function direct_account_site(data, name, { site, remove = false }) {
   const home = instance_home(data, name);
   if (read_os_users(data)[name]) return account_env(data, name, 'direct', { home, site, remove });
   const { create_direct_link, remove_direct_link } = await import('./remote_launch.mjs');
-  if (remove) { remove_direct_link(home); return { ok: true }; }
-  return { machine: create_direct_link(home, site).id };
+  const run = () => {
+    if (remove) { remove_direct_link(home); return { ok: true }; }
+    return { machine: create_direct_link(home, site).id };
+  };
+  try { return run(); }
+  catch (error) {
+    // Left sealed by the account's former Windows user: keep it aside and make the identity as the owner.
+    if (error.code !== 'links_unreadable') throw error;
+    set_aside_machine_links(home);
+    return run();
+  }
 }
 
 /** Ask the online site to let go of an account's computer; a site without this (older) or without it any more is done. */

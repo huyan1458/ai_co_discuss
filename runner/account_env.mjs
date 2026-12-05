@@ -326,6 +326,19 @@ async function direct(request) {
   }
 }
 
+/** Hand this user's identity file to the owner before this user goes: its contents, or null when it has none it can open. */
+async function links_export(request) {
+  const { readable_machine_links } = await import('./remote_launch.mjs');
+  return { links: readable_machine_links(request.home) };
+}
+
+/** Take over the identity file the owner wrote before this user existed, sealed again for this user. */
+async function links_adopt(request) {
+  const { save_machine_links } = await import('./remote_launch.mjs');
+  save_machine_links(request.home, request.links);
+  return { ok: true };
+}
+
 async function attachment_cache({ home, clear }) {
   const { manage_attachment_cache } = await import('./attachment_cache.mjs');
   const { local_settings } = await import('./discussion_setup.mjs');
@@ -339,6 +352,7 @@ async function main() {
   // The job folder is the owner's; the request goes when the owner removes it.
   try { rmSync(path, { force: true }); } catch { /* removed with the job folder */ }
   const run = { init, status, skills: () => skills(job, request), 'managed-skills': () => skills(job, request), prompt, site, direct,
+    'links-export': links_export, 'links-adopt': links_adopt,
     'attachment-cache': attachment_cache }[action];
   if (!run) throw new Error(`未知操作：${action}`);
   process.stdout.write(`${JSON.stringify(await run(request))}\n`);

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -1608,6 +1608,34 @@ test('an identity file sealed by another Windows user is kept aside and remade; 
   assert.throws(() => test_account_env(root, 'direct', request));
   assert.equal(readFileSync(file, 'utf8'), '{ broken');
   assert.equal(readdirSync(home).filter(item => item.startsWith('machine-links.json.unreadable-')).length, 1);
+});
+
+test('switching an account to or from its own Windows user hands its identity file over with the same bindings, or drops an empty one', { skip: process.platform !== 'win32' }, async () => {
+  const { save_machine_links, readable_machine_links } = await import('../runner/remote_launch.mjs');
+  const { data, ops } = fixture();
+  const home = instance_home(data, 'demo'), file = join(home, 'machine-links.json');
+  const binding = { 'https://relay.example': { id: 'a'.repeat(32), token: 't', private_key: { k: 'p' } } };
+  const jobs = [];
+  // The account's jobs run as the current user here: what is checked is what the panel hands to them and keeps.
+  ops.account_env = (_data, _name, action, request) => { jobs.push(action); return test_account_env(dirname(home), action, request); };
+  ops.create_os_user = () => ({});
+  ops.use_shared_programs = () => {};
+  ops.remove_os_user = () => {};
+  const { request } = await serve(data, ops);
+  const cookie = (await request('/enter?key=owner-key')).headers.get('set-cookie').split(';')[0];
+  mkdirSync(home, { recursive: true });
+  save_machine_links(home, { sites: binding });
+  assert.equal((await request('/api/accounts/demo/os-user', { cookie, body: {} })).status, 200);
+  assert.deepEqual(jobs, ['links-adopt'], 'sealed again by the account itself');
+  assert.deepEqual(readable_machine_links(home).sites, binding, 'the same id and keys');
+  assert.equal((await request('/api/accounts/demo/os-user/remove', { cookie, body: {} })).status, 200);
+  assert.deepEqual(jobs, ['links-adopt', 'links-export']);
+  assert.deepEqual(readable_machine_links(home).sites, binding);
+  save_machine_links(home, { sites: {} });
+  jobs.length = 0;
+  assert.equal((await request('/api/accounts/demo/os-user', { cookie, body: {} })).status, 200);
+  assert.deepEqual(jobs, []);
+  assert.equal(existsSync(file), false, 'a file with no binding is not handed over but removed');
 });
 
 test('closing the other drives to hosted accounts is refused while what they run lies on one', () => {

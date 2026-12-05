@@ -4,7 +4,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +88,24 @@ export function set_aside_machine_links(home) {
   renameSync(path, kept);
   links_cache.delete(path);
   return kept;
+}
+
+/**
+ * Read a service home's identity file as this user without sealing it again, for handing it to another Windows user.
+ * Null when there is none, or this user cannot open or parse it (it is then left for whoever can).
+ */
+export function readable_machine_links(home) {
+  try {
+    const stored = JSON.parse(readFileSync(join(home, LINKS_FILE), 'utf8'));
+    return stored.dpapi ? JSON.parse(unseal_links(stored.dpapi)) : stored;
+  } catch { return null; }
+}
+
+/** Drop a service home's identity file; used when it holds nothing worth handing on. */
+export function discard_machine_links(home) {
+  const path = join(home, LINKS_FILE);
+  rmSync(path, { force: true });
+  links_cache.delete(path);
 }
 
 /** Save every site this computer is paired with, sealed on Windows. */

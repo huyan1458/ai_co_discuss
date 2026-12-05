@@ -2,6 +2,10 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.18 (2026-12-05 04:19)
+
+- Changed: This release only contains behind-the-scenes stability fixes; nothing changes in rooms.
+
 ## 0.6.17 (2026-12-05 03:53)
 
 - Fixed: In the English interface, the @ menu now shows "Everyone" and "Everyone in turn" and inserts @all and @all-seq instead of Chinese names.
