@@ -2,6 +2,10 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.17 (2026-12-05 03:53)
+
+- Fixed: In the English interface, the @ menu now shows "Everyone" and "Everyone in turn" and inserts @all and @all-seq instead of Chinese names.
+
 ## 0.6.16 (2026-12-05 00:58)
 
 - Changed: After you submit a question card, your answer appears in the chat right away, showing the question and all options with your choice highlighted.

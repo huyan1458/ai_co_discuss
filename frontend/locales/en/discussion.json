@@ -554,5 +554,7 @@
   "智能调度记录": "Smart scheduling records",
   "在自己的房间里，这里按时间列出智能调度对每条消息的判断：选了什么、各选项的概率、模型看到的输入。分享页不包含这些记录。": "In your own room, this lists smart scheduling's decision on each message over time: what it chose, each option's probability, and the input the model saw. Share pages don't include these records.",
   "总结经验": "Summarize lessons",
-  "请主持人把这个房间的做法总结成经验或工作流，后面可写方向": "Ask the host to turn this room's ways of working into rules or workflows; add a focus after it if you like"
+  "请主持人把这个房间的做法总结成经验或工作流，后面可写方向": "Ask the host to turn this room's ways of working into rules or workflows; add a focus after it if you like",
+  "全体成员": "Everyone",
+  "全体依次": "Everyone in turn"
 }

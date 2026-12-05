@@ -101,7 +101,7 @@ import MemoBlock from "./memo-block.js";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { animate, motion, useSpring, useTransform } from "motion-v";
 import FlipDigit from "./FlipDigit.vue";
-import { t } from './i18n.js';
+import { locale, t } from './i18n.js';
 import { experience_status, experience_with_admission } from "./experience-status.js";
 import ExternalMemberDialog from "./ExternalMemberDialog.vue";
 import { declined, awaiting_member, copy_seat_link as copy_seat } from "./external-members.js";
@@ -1871,9 +1871,10 @@ const ALL_ALIASES = [ALL_MENTION, "all"];
 /** @全体依次 (or @all-seq) answers one after another in the room's speaking order without smart scheduling. */
 const SEQUENTIAL_MENTION = "全体依次";
 const SEQUENTIAL_ALIASES = [SEQUENTIAL_MENTION, "all-seq"];
+// Outside Chinese the menu shows and inserts the English aliases, which the server reads the same way.
 const GROUP_MENTIONS = {
-  [ALL_MENTION]: { search: "all 同时", icon: "i-lucide-users" },
-  [SEQUENTIAL_MENTION]: { search: "all-seq 顺序 依次", icon: "i-lucide-list-ordered" },
+  [ALL_MENTION]: { label: t("全体成员"), handle: locale.startsWith("zh") ? ALL_MENTION : "all", search: "all 同时", icon: "i-lucide-users" },
+  [SEQUENTIAL_MENTION]: { label: t("全体依次"), handle: locale.startsWith("zh") ? SEQUENTIAL_MENTION : "all-seq", search: "all-seq 顺序 依次", icon: "i-lucide-list-ordered" },
 };
 /** The order the server asks members in: the room's default speaking order. */
 const in_turn = (members) => {
@@ -1891,7 +1892,7 @@ const mention_members = computed(() => {
   const names = [...(mention_all.value ? Object.keys(GROUP_MENTIONS) : []), ...in_turn(free_members.value).map(member => member.name)];
   const query = mention_context.value?.query.toLocaleLowerCase() || "";
   const by_pinyin = PINYIN_QUERY.test(query);
-  return names.filter(name => (GROUP_MENTIONS[name] ? `${name} ${GROUP_MENTIONS[name].search}` : `${name} ${bridge.display_name(name)}`).toLocaleLowerCase().includes(query)
+  return names.filter(name => (GROUP_MENTIONS[name] ? `${name} ${GROUP_MENTIONS[name].label} ${GROUP_MENTIONS[name].search}` : `${name} ${bridge.display_name(name)}`).toLocaleLowerCase().includes(query)
     || (by_pinyin && !GROUP_MENTIONS[name] && pinyin_match(bridge.display_name(name), query)));
 });
 /**
@@ -2257,7 +2258,7 @@ function update_mention(event) {
 }
 
 /** What @ inserts for a member: its on-screen nickname when that names it alone, otherwise its member name. */
-const mention_handle = (name) => GROUP_MENTIONS[name] ? name : bridge.mention_handles(name, free_members.value.map((member) => member.name))[0];
+const mention_handle = (name) => GROUP_MENTIONS[name] ? GROUP_MENTIONS[name].handle : bridge.mention_handles(name, free_members.value.map((member) => member.name))[0];
 /** Replace just the active token and leave the caret ready for the next word. */
 async function select_mention(option) {
   if (!mention_context.value || mention_context.value.composing || !mention_options.value.some((item) => item.key === option.key)) return;
@@ -6128,7 +6129,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <template v-else>
                 <UAvatar v-if="GROUP_MENTIONS[option.name]" :icon="GROUP_MENTIONS[option.name].icon" :alt="option.name" size="xs" class="channel-avatar" />
                 <UAvatar v-else :src="bridge.identities[option.name]?.icon" :text="bridge.identities[option.name]?.initials" :alt="bridge.display_name(option.name)" size="xs" :class="['channel-avatar', bridge.identities[option.name]?.style]" />
-                <span>{{ GROUP_MENTIONS[option.name] ? option.name : bridge.display_name(option.name) }}</span><small>@{{ mention_handle(option.name) }}</small>
+                <span>{{ GROUP_MENTIONS[option.name] ? GROUP_MENTIONS[option.name].label : bridge.display_name(option.name) }}</span><small>@{{ mention_handle(option.name) }}</small>
               </template>
             </button>
             </template>

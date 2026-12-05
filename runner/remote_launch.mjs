@@ -4,7 +4,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +63,33 @@ function dpapi(mode, base64) {
     { input: base64, encoding: 'utf8', windowsHide: true }).trim();
 }
 
+/**
+ * Open a sealed identity file. One this Windows user cannot open while its own sealing works was sealed by another user
+ * (a hosted account's home written by the owner before the account had its own user); that is reported with the code
+ * `links_unreadable`, any other failure as it came.
+ */
+function unseal_links(sealed) {
+  try { return Buffer.from(dpapi('Unprotect', sealed), 'base64').toString('utf8'); }
+  catch (error) {
+    let own_sealing_works = false;
+    try { own_sealing_works = dpapi('Unprotect', dpapi('Protect', 'cHJvYmU=')) === 'cHJvYmU='; } catch { /* report the original */ }
+    if (!own_sealing_works) throw error;
+    throw Object.assign(new Error('身份文件由另一个 Windows 用户加密，当前用户无法打开'), { code: 'links_unreadable' });
+  }
+}
+
+/**
+ * Move an identity file this user cannot open out of the way, kept beside it for the user who sealed it, so a new
+ * identity can be made. Returns the name it was kept under.
+ */
+export function set_aside_machine_links(home) {
+  const path = join(home, LINKS_FILE);
+  const kept = `${path}.unreadable-${Date.now()}`;
+  renameSync(path, kept);
+  links_cache.delete(path);
+  return kept;
+}
+
 /** Save every site this computer is paired with, sealed on Windows. */
 export function save_machine_links(home, links) {
   const path = join(home, LINKS_FILE);
@@ -81,7 +108,7 @@ export function machine_links(home) {
   if (cached?.raw === raw) return JSON.parse(cached.text);
   const stored = JSON.parse(raw);
   if (stored.dpapi) {
-    const text = Buffer.from(dpapi('Unprotect', stored.dpapi), 'base64').toString('utf8');
+    const text = unseal_links(stored.dpapi);
     links_cache.set(path, { raw, text });
     return JSON.parse(text);
   }

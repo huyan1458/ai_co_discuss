@@ -312,9 +312,18 @@ async function site(request) {
 
 /** Create or remove this user's direct identity; the panel records which computer id is which account. */
 async function direct(request) {
-  const { create_direct_link, remove_direct_link } = await import('./remote_launch.mjs');
-  if (request.remove) { remove_direct_link(request.home); return { ok: true }; }
-  return { machine: create_direct_link(request.home, request.site).id };
+  const { create_direct_link, remove_direct_link, set_aside_machine_links } = await import('./remote_launch.mjs');
+  const run = () => {
+    if (request.remove) { remove_direct_link(request.home); return { ok: true }; }
+    return { machine: create_direct_link(request.home, request.site).id };
+  };
+  try { return run(); }
+  catch (error) {
+    // Sealed by the owner before this account had its own user: keep it aside and make the identity as this user.
+    if (error.code !== 'links_unreadable') throw error;
+    set_aside_machine_links(request.home);
+    return run();
+  }
 }
 
 async function attachment_cache({ home, clear }) {

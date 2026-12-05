@@ -1588,6 +1588,28 @@ test('an account whose side cannot be taken down keeps its record, gets no secon
   assert.equal(switched, false, 'the Windows user is not changed while its identity is left behind');
 });
 
+test('an identity file sealed by another Windows user is kept aside and remade; any other failure leaves it untouched', { skip: process.platform !== 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'panel-direct-'));
+  folders.push(root);
+  const home = join(root, 'service'), file = join(home, 'machine-links.json');
+  const request = { home, site: 'https://codiscuss.example' };
+  // Bytes no key of this user opens, as one sealed by the owner before the account had its own user.
+  mkdirSync(home);
+  const foreign = JSON.stringify({ dpapi: Buffer.from('sealed by someone else').toString('base64') });
+  writeFileSync(file, foreign);
+  const { machine } = test_account_env(root, 'direct', request);
+  assert.match(machine, /^[0-9a-f]{32}$/);
+  const kept = readdirSync(home).filter(item => item.startsWith('machine-links.json.unreadable-'));
+  assert.equal(kept.length, 1);
+  assert.equal(readFileSync(join(home, kept[0]), 'utf8'), foreign, 'the original bytes are kept for the user who sealed them');
+  assert.equal(test_account_env(root, 'direct', request).machine, machine, 'the new identity is readable and kept');
+  // A failure that is not about whose seal it is never moves the file.
+  writeFileSync(file, '{ broken');
+  assert.throws(() => test_account_env(root, 'direct', request));
+  assert.equal(readFileSync(file, 'utf8'), '{ broken');
+  assert.equal(readdirSync(home).filter(item => item.startsWith('machine-links.json.unreadable-')).length, 1);
+});
+
 test('closing the other drives to hosted accounts is refused while what they run lies on one', () => {
   assert.deepEqual(blocking_paths(['C:\ProgramData\CoDiscuss', 'c:\Users\alice', '', 'D:\tools\node'], 'C:'), ['D:\tools\node']);
   assert.deepEqual(blocking_paths(['C:\ProgramData\CoDiscuss'], 'C:'), []);
