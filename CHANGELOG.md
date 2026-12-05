@@ -2,6 +2,11 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.15 (2026-12-04 22:59)
+
+- Fixed: On phones, the keyboard no longer covers the editor or comment box when editing project files.
+- Fixed: Long scheduled report descriptions no longer overflow their card; they show two lines with the full text on hover.
+
 ## 0.6.14 (2026-12-04 09:11)
 
 - Fixed: Large blank gaps between pending items on the Experience page on iPhone, and the project files header taking an extra row on phones.

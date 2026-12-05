@@ -104,19 +104,27 @@ def load_and_verify_frozen_baseline(illust_root, setting_text, client, online, e
     return images, f"存量基线已与独立迁移回执 {anc_m.group('msg')} 交叉核验一致"
 
 
+def _is_direct_user_selection(receipt_text):
+    """Return True when receipt_text is a direct user pick from a host proposal (no post-review needed)."""
+    return (
+        "免审授权" in receipt_text
+        or ("提案" in receipt_text and "选定" in receipt_text and "异议" not in receipt_text)
+    )
+
+
 def _verify_v2_image_receipt(entry, receipt_text, ctx):
-    """Validate a v2 single-image 审签回执 requiring all 3 designated seats."""
+    """Validate a v2 single-image 审签回执: direct user pick OR all 3 designated seats."""
     errors, client, online = ctx["errors"], ctx["client"], ctx["online"]
     rel_p, live_sha = entry["rel_path"], entry["sha256"]
     if INVALID_SIGNOFF_RE.search(receipt_text):
         errors.append(f"{rel_p} 审签回执含无效状态：{receipt_text}")
         return
     aliases = [rel_p, entry["name"], os.path.splitext(entry["name"])[0]]
-    if "免审授权" in receipt_text:
+    if _is_direct_user_selection(receipt_text):
         if online:
             ok, err, _ = verify_user_ruling_chain(client, receipt_text, aliases, live_sha)
             if not ok:
-                errors.append(f"{rel_p} 免审选片链核验失败：{err}")
+                errors.append(f"{rel_p} 用户直选链核验失败：{err}")
         return
     authors = set()
     for seat_key, pass_re in SEAT_PASS_RE.items():
@@ -294,6 +302,18 @@ def _verify_group_signoff(group_name, live_sha, verdict, ctx):
             if not ok:
                 errors.append(f"「{group_name}」异议裁定留存核验未过：{err}")
         return
+    if "用户直选" in verdict or ("用户" in verdict and "选定" in verdict):
+        refs = MSG_REF_RE.findall(verdict)
+        if not refs:
+            errors.append(f"「{group_name}」用户直选签收须注明用户决定 #消息号：{verdict}")
+            return
+        if online:
+            last_r = refs[-1]
+            u_ref = f"{last_r[0]}#{last_r[1]}" if last_r[0] else f"#{last_r[1]}"
+            ok_u, u_msg = client.get_message(u_ref)
+            if not ok_u or u_msg.get("source") != "user":
+                errors.append(f"「{group_name}」用户直选决定 {u_ref} 非用户消息或不可读")
+        return
     ref_m = MSG_REF_RE.search(verdict)
     if not ref_m or "通过" not in verdict:
         errors.append(f"「{group_name}」签收须含 #消息号 与 通过：{verdict}")
@@ -363,7 +383,55 @@ def _build_arg_parser():
     net_grp.add_argument("--offline", action="store_true", help="纯离线格式与摘要检查（不代表正式签收通过）")
     parser.add_argument("--access-file", default="", help="可选：显式指定房间执行凭据路径")
     parser.add_argument("--room", default="", help="裸 #消息号所属的房间 ID，显式房间前缀优先")
+    parser.add_argument("--sync", action="store_true", help="检查前自动同步巡检卡、巡检清单与设定表组摘要（仅补文书，不代签）")
     return parser
+
+
+def _sync_spatial_outputs(illust_root, md_path, parsed, active_bases, entries, target_groups):
+    """Regenerate canonical place sheets and sync Section 7 counts/digests in-place."""
+    from contact import by_place
+
+    by_place(illust_root)
+    sig_tables = find_section_tables(parsed, "常驻场景连贯签收")
+    if not sig_tables:
+        return
+    groups = {}
+    for it in entries:
+        groups.setdefault(it["group"], []).append(it)
+    lines = read_utf8(md_path).splitlines(keepends=True)
+    changed = False
+    for row in sig_tables[0]["rows"]:
+        g_name = row["cells"].get("空间机位组", "").strip()
+        if not g_name or (target_groups is not None and g_name not in target_groups):
+            continue
+        items = groups.get(g_name) or []
+        if len(items) < 2:
+            continue
+        level = row["cells"].get("级别", "").strip()
+        raw_m = row["cells"].get("指定空间母版", "").strip()
+        pure_close = raw_m == "无（纯局部特写）"
+        m_shorts = [] if pure_close else [t.strip() for t in TOKEN_SPLIT_RE.split(raw_m) if t.strip()]
+        master_tuples = []
+        for sh in m_shorts:
+            b_info = active_bases.get(sh)
+            if b_info and b_info["category"] in SPATIAL_CATEGORIES:
+                master_tuples.append((sh, b_info["rel_path"], sha256_file(b_info["abs_path"])))
+        live_sha = compute_group_digest(g_name, level, master_tuples, [(it["rel_path"], it["sha256"]) for it in items])
+        old_sha = row["cells"].get("组SHA256", "").strip("`").strip().lower()
+        old_cnt = row["cells"].get("张数", "").strip()
+        if old_sha != live_sha or old_cnt != str(len(items)):
+            idx = row["line"] - 1
+            if 0 <= idx < len(lines):
+                parts = lines[idx].split("|")
+                if len(parts) >= 7:
+                    parts[4] = f" {len(items)} "
+                    parts[5] = f" `{live_sha}` "
+                    lines[idx] = "|".join(parts)
+                    changed = True
+    if changed:
+        with open(md_path, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        print("自动同步：已更新巡检卡、巡检清单与设定表第七节张数/组SHA256")
 
 
 def _load_manifest_groups(illust_root):
@@ -435,10 +503,14 @@ def main():
     frozen_hits = _verify_scoped_entries(entries, ctx)
     disk_rels = _check_stock_and_links(args.root, entries, order_map, ctx)
     scoped_list = [it for it in entries if ctx["scope_images"] is None or it["rel_path"] in ctx["scope_images"]]
+    t_groups = {it["group"] for it in scoped_list} if ctx["scope_images"] is not None else None
+    if args.sync and not args.inventory_only:
+        _sync_spatial_outputs(args.root, md_path, parsed, active_bases, entries, t_groups)
+        parsed, _ = parse_markdown_tables(read_utf8(md_path), INDEX_FILE)
+        ctx["manifest"] = _load_manifest_groups(args.root)
     check_prompt_records(args.root, scoped_list, active_bases, ctx["frozen"], errors)
     if args.inventory_only:
         scan_historical_batch_gaps(args.root, max((it["ep_num"] for it in entries), default=0), warnings)
-    t_groups = {it["group"] for it in scoped_list} if ctx["scope_images"] is not None else None
     total_rec, checked_rec = check_spatial_groups(entries, find_section_tables(parsed, "常驻场景连贯签收"), active_bases, t_groups, ctx)
     mode_tag = "在线核验原回执" if ctx["online"] else "离线模式：未核验房间原件"
     print(

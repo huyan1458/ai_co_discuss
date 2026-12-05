@@ -2171,6 +2171,10 @@ onBeforeUnmount(() => {
 /* The shared comment box (channel.css), placed inside the dialog instead of on the page. */
 .file-comment { position: absolute; z-index: 4; max-width: calc(100% - 16px); }
 .file-comment.is-docked { inset: auto 0 0; max-width: none; padding-bottom: calc(var(--keyboard-inset, 0px) + 12px); }
+/* With the keyboard open the window is fitted to the visible area (phones, below), so the bar stays at the body's bottom.
+   The chat's rule hangs it from the visible height, measured from the screen top, which here would push it down by the
+   window's head, behind the keyboard (2026-12-04 user #26108). */
+:root[style*="--keyboard-viewport-height"] .file-comment.is-docked { top: auto; bottom: 0; transform: none; padding-bottom: 12px; }
 .file-listen-dock { position: absolute; inset: auto 0 12px; z-index: 3; display: flex; justify-content: center; gap: 8px; pointer-events: none; }
 .file-listen-dock { flex-wrap: wrap; padding-inline: 8px; }
 .project-html-loading { position: absolute; inset: 0; pointer-events: none; }
@@ -2209,7 +2213,8 @@ onBeforeUnmount(() => {
 .file-float-close:hover { background: var(--ui-bg-accented); color: var(--ui-text); }
 
 @media (max-width: 640px) {
-  :global(.project-editor) { width: 100vw; height: 100dvh; }
+  /* Fitted above the keyboard like the chat, top-aligned since the page is pinned at the top. */
+  :global(.project-editor) { width: 100vw; height: var(--keyboard-viewport-height, 100dvh); margin: 0; }
   .project-editor-frame { border: 0; border-radius: 0; }
   .project-editor-tab-name { padding-left: 10px; }
   /* The tabs get the whole first row (user 2026-11-20, #6131): the "..." menu and fold button sit at the right of the

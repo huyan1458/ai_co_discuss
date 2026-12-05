@@ -149,12 +149,17 @@ class RoomClient:
         match = MSG_REF_RE.fullmatch(ref_str.strip())
         if not match:
             return False, f"消息号格式非法：{ref_str}"
-        room_id, msg_id = match.group(1) or self.default_room, match.group(2)
+        explicit_room, msg_id = match.group(1), match.group(2)
+        room_id = explicit_room or self.default_room
         cache_key = (room_id, msg_id)
         if cache_key in self._msg_cache:
             return self._msg_cache[cache_key]
         args = ["message", "view"] + ([room_id, msg_id] if room_id else [msg_id])
         ok, data = self._run_json(args)
+        if not ok and not explicit_room and self._task_room and self._task_room != room_id:
+            ok2, data2 = self._run_json(["message", "view", self._task_room, msg_id])
+            if ok2:
+                ok, data = ok2, data2
         result = (True, data) if ok else (False, f"读取消息 {ref_str} 失败：{data}")
         self._msg_cache[cache_key] = result
         return result

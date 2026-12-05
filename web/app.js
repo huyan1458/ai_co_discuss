@@ -5198,16 +5198,25 @@ async function upload_draft(room_id, actor, item) {
     if (attachment || draft_upload_cancelled(item)) return attachment;
   }
   if (!item.auto_cloud_attempted && goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
+  // Once a file of a message's batch went to the cloud, the rest follow (user #26202); a file that went directly
+  // decides nothing, so each next one is still measured and can switch when the network turns slow (#26213).
+  const batch = item.upload_batch;
+  const can_switch = !item.auto_cloud_attempted && actor === "用户" && item.file.size > 0
+    && item.file.size <= state.attachment_limit_mib * 1024 * 1024 && can_use_attachment_cloud();
+  if (can_switch && batch?.route === "cloud") {
+    item.auto_cloud_attempted = true;
+    return upload_draft_via_cloud(room_id, actor, item, null);
+  }
   const params = new URLSearchParams({ file_name: item.file.name, actor, submission_id: item.upload_submission });
   if (item.private_scope) params.set("private_scope", "1");
   // 100% is kept for the site having the file: every part can be in while the computer is still handing it over.
   const direct = actor === "用户" && can_open_local();
   const request = new AbortController();
   item.upload_request = request;
-  const transfer = !item.auto_cloud_attempted && actor === "用户" && item.file.size > 0
-    && item.file.size <= state.attachment_limit_mib * 1024 * 1024 && can_use_attachment_cloud()
+  const transfer = can_switch
     ? attachment_switch(item.file, "upload", () => {
       item.auto_cloud_attempted = true;
+      if (batch) batch.route = "cloud";
       request.abort(CLOUD_SWITCH);
     }) : null;
   request.signal.addEventListener("abort", () => transfer?.stop(), { once: true });
@@ -5226,21 +5235,7 @@ async function upload_draft(room_id, actor, item) {
   } catch (error) {
     if (draft_upload_cancelled(item)) { transfer?.finish("cancelled"); return; }
     if (request.signal.reason !== CLOUD_SWITCH) { report_upload_percent(item, null); throw error; }
-    const attachment = await upload_object_draft(room_id, actor, item, { via_cloud: true }).catch(async () => {
-      if (draft_upload_cancelled(item)) { transfer?.finish("cancelled"); return null; }
-      try {
-        const recovered = await recover_draft_cloud_upload(room_id, item);
-        if (!recovered) transfer?.finish(draft_upload_cancelled(item) ? "cancelled" : "failed");
-        return recovered;
-      } catch (error) {
-        transfer?.finish("failed");
-        throw error;
-      }
-    });
-    transfer?.finish(attachment && attachment.storage !== "object" ? "complete" : "cancelled");
-    // The switch shows on the draft's own card as a cloud badge, not a toast (user 2026-12-03, #24721).
-    if (!attachment && !draft_upload_cancelled(item)) return upload_draft(room_id, actor, item);
-    return;
+    return await upload_draft_via_cloud(room_id, actor, item, transfer);
   } finally {
     transfer?.stop();
     if (item.upload_request === request) item.upload_request = null;
@@ -5248,6 +5243,30 @@ async function upload_draft(room_id, actor, item) {
   item.uploaded = result.attachment.id;
   if (item.upload_percent != null) report_upload_percent(item, 100);
   if (/^image\/(png|jpeg|webp)$/.test(result.attachment.content_type)) createImageBitmap(item.file).then(bitmap => store_attachment_thumbnail(result.attachment, bitmap)).catch(() => {});
+}
+
+/**
+ * Send one draft through the cloud space after its batch or its own transfer chose it (`transfer` is that measurement,
+ * null when the batch decided). A failed try uploads the file directly again, and the rest of the batch is measured again.
+ */
+async function upload_draft_via_cloud(room_id, actor, item, transfer) {
+  const attachment = await upload_object_draft(room_id, actor, item, { via_cloud: true }).catch(async () => {
+    if (draft_upload_cancelled(item)) { transfer?.finish("cancelled"); return null; }
+    try {
+      const recovered = await recover_draft_cloud_upload(room_id, item);
+      if (!recovered) transfer?.finish(draft_upload_cancelled(item) ? "cancelled" : "failed");
+      return recovered;
+    } catch (error) {
+      transfer?.finish("failed");
+      throw error;
+    }
+  });
+  transfer?.finish(attachment && attachment.storage !== "object" ? "complete" : "cancelled");
+  // The switch shows on the draft's own card as a cloud badge, not a toast (user 2026-12-03, #24721).
+  if (!attachment && !draft_upload_cancelled(item)) {
+    if (item.upload_batch) item.upload_batch.route = null;
+    return upload_draft(room_id, actor, item);
+  }
 }
 
 // The largest file the site sends to object storage (OBJECT_MAX_BYTES in backend/server.py).
@@ -5428,7 +5447,10 @@ let preupload_chain = Promise.resolve();
 function preupload_drafts(items) {
   const room = state.room;
   if (!room || room.archived) return;
+  // The composer's files are one batch until the message is sent; once one goes to the cloud, the rest follow.
+  const batch = state.attachment_drafts.find(draft => draft.upload_batch)?.upload_batch || { route: null };
   for (const item of items) {
+    item.upload_batch ??= batch;
     // A file waiting its turn shows 0% rather than nothing, which reads as already in; only the relay measures a percent.
     if ((state.remote_rooms || can_open_local()) && !item.uploaded) report_upload_percent(item, 0);
     item.uploading = preupload_chain = preupload_chain.then(() => item.removed || item.uploaded ? null : upload_draft(room.id, "用户", item))

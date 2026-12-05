@@ -5956,7 +5956,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 </template>
               </template>
             </div>
-            <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span>{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
+            <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span :title="card.scheduled_duty">{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
             <div v-if="card.experience_outputs.length && (card.scheduled_duty || message.author !== '用户')" class="channel-answer-summary channel-review-outputs">
               <small>{{ t("本次产出") }}</small>
               <ul class="channel-message-text">

@@ -2,8 +2,8 @@
 name: story-serial
 description: 逐集连载小说：主持人出题，编剧打磨，写手执笔，两位批评家分别审人物与设定、审到通过，主持人验收，记录员更新状态文件；每个阶段收尾通读一遍查不合理。适用于各种题材的长篇连载
 metadata:
-  category: writing
   label: 小说连载
+  category: "writing"
 ---
 # 小说连载
 

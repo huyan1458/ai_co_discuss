@@ -1796,6 +1796,23 @@ test('a slow upload aborts the original after silence and preserves draft recove
   discard({ id: 'unfinished', room_id: 'room', use_object_upload: true, auto_cloud_attempted: true, pending_object: 'object' });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests.at(-1).path, '/api/rooms/room/attachments/object/discard');
+
+  // One batch chooses its route once: the second file follows the first into the cloud without a direct try.
+  reset();
+  recovered = null;
+  completed = { id: 'batch', storage: null, stored: true, content_type: 'text/plain' };
+  const batch = { route: null };
+  const [first, second] = [draft(), draft()].map(item => Object.assign(item, { upload_batch: batch }));
+  pending = upload('room', '用户', first);
+  await new Promise(resolve => setImmediate(resolve));
+  advance(12_000);
+  await pending;
+  assert.equal(batch.route, 'cloud');
+  const direct_signal = signal;
+  await upload('room', '用户', second);
+  assert.equal(signal, direct_signal, 'the second file of the batch is not tried directly');
+  assert.equal(second.uploaded, 'batch');
+  assert.equal(second.upload_via_cloud, true);
 });
 
 

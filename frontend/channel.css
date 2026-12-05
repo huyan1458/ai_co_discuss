@@ -863,7 +863,9 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 /* "这条不用告诉我" under a proactive MOSS report: a quiet link, opening in place into one line for the reason. */
 .channel-proactive-mute { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--ui-text-dimmed); font-size: 12px; }
 .channel-proactive-mute.is-open > :first-child { flex: 1; min-width: 0; max-width: 360px; }
-.channel-proactive-mute.is-done > [class*="icon"] { width: 13px; height: 13px; }
+.channel-proactive-mute.is-done > [class*="icon"] { width: 13px; height: 13px; flex: none; }
+/* A 定时汇报 duty can be a long prompt with unbroken JSON: wrap it inside the card and keep two lines (full text on hover). */
+.channel-proactive-mute.is-done > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .channel-message-byline > .channel-avatar { width: 28px; height: 28px; font-size: 9px; }
 .channel-message-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px; row-gap: 2px; }
 .channel-message-author, .channel-message-provenance { display: flex; align-items: center; flex-wrap: wrap; column-gap: 8px; row-gap: 2px; }

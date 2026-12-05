@@ -510,14 +510,20 @@ def _transactional_publish_dir(target_dir, next_dir, swap_fn=os.replace):
         shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def by_place(illust_root, out_dir, cols):
+def by_place(illust_root, out_dir=None, cols=4):
     """Build complete next-gen sheet directory and publish via all-or-nothing directory swap."""
+    canonical_rel = os.path.join("归档", "候选", "场景巡检")
+    canonical_dir = os.path.abspath(os.path.join(illust_root, canonical_rel))
+    if out_dir:
+        req_dir = os.path.abspath(out_dir if os.path.isabs(out_dir) else os.path.join(illust_root, out_dir))
+        if os.path.normcase(req_dir) != os.path.normcase(canonical_dir):
+            print(f"提示：巡检目录已统一锁定为 {canonical_rel}（忽略非标准 --out-dir）")
     data = load_validated_setting_data(illust_root)
     recurring = _preflight_reconcile_stock(illust_root, data)
     if recurring is None:
         print("尚无现行成图，保持现有巡检输出不变")
         return
-    target_dir = os.path.abspath(out_dir if os.path.isabs(out_dir) else os.path.join(illust_root, out_dir))
+    target_dir = canonical_dir
     parent_dir = os.path.dirname(target_dir)
     os.makedirs(parent_dir, exist_ok=True)
     prev_manifest_path = os.path.join(target_dir, MANIFEST_FILE)

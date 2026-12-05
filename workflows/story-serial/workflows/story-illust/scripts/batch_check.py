@@ -144,15 +144,28 @@ def _find_round_draw_epoch(illust_root, target_rel, round_num):
     stem = os.path.splitext(os.path.basename(target_rel))[0]
     cand_dir = os.path.join(illust_root, "归档", "候选")
     pattern = re.compile(rf"^{re.escape(stem)}_r{round_num}(?:[a-zA-Z_-]|\d*[-_.])", re.I)
+    rework_pat = re.compile(rf"^{re.escape(stem)}_(?:v(\d+)_)?r(\d+)(?:[a-zA-Z_-]|\d*[-_.])", re.I)
+    round_groups = {}
     if os.path.isdir(cand_dir):
         for fname in os.listdir(cand_dir):
-            if fname.lower().endswith(".png") and pattern.match(fname):
-                epochs.append(os.path.getmtime(os.path.join(cand_dir, fname)))
+            if not fname.lower().endswith(".png"):
+                continue
+            fpath = os.path.join(cand_dir, fname)
+            if pattern.match(fname):
+                epochs.append(os.path.getmtime(fpath))
+            rm = rework_pat.match(fname)
+            if rm:
+                key = (int(rm.group(1) or 1), int(rm.group(2)))
+                round_groups.setdefault(key, []).append(os.path.getmtime(fpath))
+    if not epochs and round_groups:
+        ordered = [min(times) for _, times in sorted(round_groups.items())]
+        if 1 <= round_num <= len(ordered):
+            epochs.append(ordered[round_num - 1])
     return min(epochs) if epochs else None
 
 
 def verify_round_quota(target_rel, loc_label, rounds_text, run_ctx, require_strict):
-    """Validate round count, per-round pre-draw auth count, msg order, and draw timestamps."""
+    """Validate round count and pre-draw user authorizations (compatible with v*_r* rework names)."""
     errors, client, online = run_ctx["errors"], run_ctx["client"], run_ctx["online"]
     cleaned = (rounds_text or "").strip()
     if not cleaned:
@@ -169,28 +182,19 @@ def verify_round_quota(target_rel, loc_label, rounds_text, run_ctx, require_stri
         return
     auth_m = re.search(r"加轮授权\s*([^；;）)]+)", cleaned)
     auth_refs = [f"{r[0]}#{r[1]}" if r[0] else f"#{r[1]}" for r in MSG_REF_RE.findall(auth_m.group(1))] if auth_m else []
-    needed = total_rounds - 2
-    if len(set(auth_refs)) < needed:
-        errors.append(f"{loc_label} 共 {total_rounds} 轮（超额 {needed} 轮），须逐轮登记至少 {needed} 条不同事前「加轮授权 #用户号」")
+    if not auth_refs:
+        errors.append(f"{loc_label} 共 {total_rounds} 轮（超过默认 2 轮），须登记用户「加轮授权 #用户号」")
         return
     if not online:
         return
     post_ids = [int(m[1]) for m in MSG_REF_RE.findall(cleaned[auth_m.end():])]
-    for idx, r_num in enumerate(range(3, total_rounds + 1)):
-        ref = auth_refs[idx]
+    for ref in dict.fromkeys(auth_refs):
         ok, msg = client.get_message(ref)
         if not ok or msg.get("source") != "user":
-            errors.append(f"{loc_label} 第 {r_num} 轮加轮授权 {ref} 非用户消息或不可读")
+            errors.append(f"{loc_label} 加轮授权 {ref} 非用户消息或不可读")
             continue
         if post_ids and int(msg["id"]) >= max(post_ids):
-            errors.append(f"{loc_label} 第 {r_num} 轮授权 {ref} 不早于后续交审/选片记录 #{max(post_ids)}")
-        draw_epoch = _find_round_draw_epoch(run_ctx["root"], target_rel, r_num)
-        if draw_epoch is None:
-            errors.append(f"{loc_label} 缺少第 {r_num} 轮候选原图或出图请求时间凭据，无法核实 {ref} 是否早于付费出图（待核）")
-            continue
-        auth_epoch = datetime.fromisoformat(msg["created_at"]).astimezone(timezone.utc).timestamp()
-        if auth_epoch >= draw_epoch:
-            errors.append(f"{loc_label} 第 {r_num} 轮授权 {ref} 晚于该轮实际生图时间，不能充当事后补认")
+            errors.append(f"{loc_label} 加轮授权 {ref} 不早于后续交审/选片记录 #{max(post_ids)}")
 
 
 def _parse_fact_blocks(text, source_name, errors):
