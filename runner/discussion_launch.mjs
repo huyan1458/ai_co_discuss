@@ -2175,8 +2175,9 @@ export function save_launch_settings(home, input, steward_patch = null, update_s
         verify_review_suggestion(previous, input[review_policy].input, input[review_policy].snapshot);
         verify_review_evidence(previous, input[review_policy]);
       }
-      if (input.experience) change_managed_experience(settings.host_experience, input.experience, input[verified_source],
-        input[internal_admission] === true, Boolean(settings.steward?.adapter));
+      // Section headings of the organized rules follow the workspace language, not the runner's system locale.
+      if (input.experience) with_channel_locale(home, () => change_managed_experience(settings.host_experience, input.experience, input[verified_source],
+        input[internal_admission] === true, Boolean(settings.steward?.adapter)));
       if (input[reviewed_pins]) clear_reviewed_pins(settings, input[reviewed_pins]);
       if (expired || input.experience?.action !== 'list') settings.host_experience.revision = (settings.host_experience.revision || 0) + 1;
     }

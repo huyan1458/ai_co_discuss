@@ -1333,8 +1333,6 @@
   "改动": "Changes",
   "MOSS 合并 · {count} 条 · 已生效": "MOSS merge · {count} · in effect",
   "MOSS 合并 · {count} 条 · 已撤销": "MOSS merge · {count} · undone",
-  "合并前：{text}": "Before: {text}",
-  "合并后：{text}": "After: {text}",
   "你改了“{text}”": "You changed “{text}”",
   "改前：{text}": "Before: {text}",
   "改后：{text}": "After: {text}",

@@ -935,6 +935,8 @@ state.stashed_drafts = [];
 state.upload_status = "";
 // A server-queued message the user chose to send now.
 state.sending_preview = null;
+// Answers to members' questions shown as their card while the site saves them; the saved message replaces each.
+state.question_previews = [];
 // The queued message whose files are being read for editing, and those already in the composer while the site removes them.
 state.queue_reading = 0;
 state.queue_taking = new Set();
@@ -2410,6 +2412,10 @@ function render_messages(result) {
   // An unchanged transcript keeps its array, so views that depend on it are not recomputed.
   if (messages.length !== state.messages.length || messages.some((message, index) => message !== state.messages[index])) state.messages = messages;
   if (queued_send_visible(state.sending_preview, messages)) state.sending_preview = null;
+  if (state.question_previews.length) {
+    const saved = new Set(messages.map(message => message.submission_id));
+    state.question_previews = state.question_previews.filter(preview => !saved.has(preview.id));
+  }
   state.message_total = result.total;
   // A message shown straight from its send response brings no cards; the ones already read stay.
   if ("cards" in result) {
@@ -4541,8 +4547,23 @@ async function queue_request(payload, on_queue = null) {
 /** Answer or cancel one question (`operation`: answer | cancel) with the version the card shows; the room refreshes either way. */
 async function question_request({ id, operation, body }) {
   const room_id = state.room.id;
+  const preview = question_answer_preview(room_id, id, operation, body);
+  if (preview) { state.question_previews = [...state.question_previews, preview]; publish_view(); }
   try { await request_json(`/api/rooms/${room_id}/questions/${id}/${operation}`, body); }
+  catch (error) {
+    if (preview) { state.question_previews = state.question_previews.filter(item => item !== preview); publish_view(); }
+    throw error;
+  }
   finally { if (state.room?.id === room_id) await refresh_room().catch(() => {}); }
+}
+
+/** The owner's answer as the card its saved message will show, put in the transcript as soon as it is sent. */
+function question_answer_preview(room_id, id, operation, body) {
+  const question = state.room?.free?.questions?.find(item => item.id === id);
+  if (operation !== "answer" || !question || !body.submission_id) return null;
+  const answers = (body.answers || []).map(({ id: item, selected, custom }) => ({ id: item, selected, ...(custom ? { custom } : {}) }));
+  return { id: body.submission_id, room_id, author: "用户", text: "", created_at: new Date().toISOString(), attachment_start: 0, files: [],
+    question_answer: { id, asker: question.asker, questions: question.questions, action: body.action || "answer", answers, text: body.text || "" } };
 }
 
 /** Put text, files and the reply (`{ id, label }` or null) in the composer as they are given. */
@@ -4787,6 +4808,7 @@ function room_sending_previews() {
   if (state.sending_preview && !queued_send_visible(state.sending_preview, state.messages)) {
     cards.push(state.sending_preview);
   }
+  cards.push(...state.question_previews.filter(preview => preview.room_id === state.room?.id && !visible.has(preview.id)));
   return cards;
 }
 

@@ -32,3 +32,35 @@ function tidy(parts) {
   }
   return merged.map(part => part.changed && TRIVIAL.test(part.text) ? { ...part, changed: false } : part);
 }
+
+// The rules in a host-readable text, by entry id. Reads both layouts the host gets: "[id] text" before the first
+// merge and "- text [id]" under section headings after; a leading list marker is not part of the rule.
+const ID_FIRST = /^\[([^\]\s]+)\]\s?(.*)$/, ID_LAST = /^(.*?)\s*\[([^\]\s]+)\]$/;
+const bare = text => text.replace(/^(?:[-*]\s+)+/, "").trim();
+function entry_map(text) {
+  const map = new Map();
+  let open = null, pending = [];
+  for (const raw of String(text || "").split("\n")) {
+    const line = raw.trim();
+    if (!line || /^#{1,6}\s/.test(line)) continue;
+    let match = line.match(ID_FIRST);
+    if (match) { open = match[1]; pending = []; map.set(open, match[2]); continue; }
+    match = open ? null : line.match(ID_LAST);
+    if (match) { map.set(match[2], [...pending, match[1]].join("\n")); pending = []; continue; }
+    if (open) map.set(open, map.get(open) + "\n" + line);
+    else pending.push(line);
+  }
+  for (const [id, value] of map) map.set(id, bare(value));
+  return map;
+}
+/** What a merge changed, rule by rule (matched by entry id, not by line position). */
+export function entry_changes(before, after) {
+  const old_rules = entry_map(before), new_rules = entry_map(after);
+  const changed = [], added = [], removed = [];
+  for (const [id, text] of new_rules) {
+    if (!old_rules.has(id)) added.push(text);
+    else if (old_rules.get(id) !== text) changed.push({ before: old_rules.get(id), after: text, parts: diff_parts(old_rules.get(id), text) });
+  }
+  for (const [id, text] of old_rules) if (!new_rules.has(id)) removed.push(text);
+  return { changed, added, removed, same: new_rules.size - added.length - changed.length };
+}

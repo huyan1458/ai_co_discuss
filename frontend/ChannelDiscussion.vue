@@ -56,6 +56,7 @@ import ComposerModeSwitch from "./ComposerModeSwitch.vue";
 import { adapter_capabilities } from "../runner/adapters/profiles.mjs";
 import ComposerMediaBar from "./ComposerMediaBar.vue";
 import MediaRequestCard from "./MediaRequestCard.vue";
+import QuestionAnswerCard from "./QuestionAnswerCard.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import MemberTextDialog from "./MemberTextDialog.vue";
 import { room_image_mode } from "./use-discussion.js";
@@ -5525,7 +5526,8 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                   </div>
                   <div class="channel-message-provenance channel-message-facts"><time>{{ short_clock_time(card.created_at) }}</time><span class="channel-sending-status" role="status"><UploadPercent v-if="message.index === 0 && !card.waiting && !card.saved_id && !card.retrying && sending_uploads" :id="sending_uploads.id" v-slot="{ percent, phase }">{{ sending_upload_text(percent, phase) }}</UploadPercent><template v-else>{{ card.saved_id ? `#${card.saved_id}` : card.retrying ? t('网络不稳，第 {value1} 次重试…', { value1: card.retrying }) : t('发送中…') }}</template></span></div>
                 </div>
-                <div class="channel-answer"><div class="channel-message-text markdown-body" v-html="sending_html(card)"></div></div>
+                <QuestionAnswerCard v-if="card.question_answer" :answer="card.question_answer" />
+                <div v-else class="channel-answer"><div class="channel-message-text markdown-body" v-html="sending_html(card)"></div></div>
                 <!-- The files show at once from this browser's own copy while they upload. -->
                 <div v-if="sending_listed(card).length" class="message-attachments">
                   <span v-for="file in sending_listed(card)" :key="file.preview_url" class="attachment-image is-uploading"><img :src="file.preview_url" :alt="file.name"><AttachmentUploadRing :id="file.id" pending :done="file.uploaded || Boolean(card.saved_id)" /></span>
@@ -5841,6 +5843,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 <UButton type="submit" :label="t('回退并发送')" size="xs" color="primary" :disabled="!card.editing_plan" :loading="card.editing_pending" />
               </div>
             </form>
+            <QuestionAnswerCard v-else-if="message.question_answer" :answer="message.question_answer" />
             <MediaRequestCard v-else-if="message.media_request" embedded :request="message.media_request"
               :prompt="message.text" :items="media_message_items(message)" :load-source="bridge.open_attachment_url"
               :references="media_published_references.get(message.submission_id) || []"

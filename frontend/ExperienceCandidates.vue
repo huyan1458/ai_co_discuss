@@ -3,8 +3,8 @@
  * 待你确认 on the experience page (design: room 06ca7288ddcb #25969; flow: #25960, #25966).
  * Suggestions from the owner, MOSS's daily review and room summaries are candidates: "采纳" only marks one as chosen;
  * "提交" hands the chosen batch to MOSS, which merges it with the current rules once, and then it takes effect. A card
- * above the list follows the batch: merging, in effect (with the whole before/after and 撤销), conflict (pick which
- * sentence stays, then 再提交) or failed. Workflow suggestions stay in the list with 查看草稿 and are never merged.
+ * above the list follows the batch while it still needs the owner: merging, conflict or failed; once in effect it moves
+ * to 最近 on the overview (with 撤销 there). Workflow suggestions stay in the list with 查看草稿 and are never merged.
  * Props: `workflowsOnly` shows only workflow suggestions (the 工作流建议 page). Emits `source` (open where a suggestion
  * came from) and `draft` (open a workflow draft).
  */
@@ -17,7 +17,7 @@ const props = defineProps({ workflowsOnly: Boolean });
 const emit = defineEmits(["source", "draft"]);
 const { view, bridge } = inject("discussion");
 const data = computed(() => view.value.launch.host_experience || {});
-const DAY = 86400000, CARD_HOURS = 24;
+const DAY = 86400000;
 
 const year_field = value => calendar_day(value).slice(0, 4) === calendar_day(Date.now()).slice(0, 4) ? {} : { year: "numeric" };
 const short_time = value => value ? format_datetime(value, { ...year_field(value), month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : "";
@@ -74,19 +74,17 @@ const menu = item => [[
   { label: t("不要了"), icon: "i-lucide-x", onSelect: () => act({ action: "reject", id: item.id }) },
 ]];
 
-// The batch card: the newest merge, while it is running, in conflict or failed, or in effect for a day.
+// The batch card: the newest merge while it is running, in conflict or failed.
 const merges = computed(() => (data.value.admissions || []).filter(job => job.operation === "merge"));
 const card = computed(() => {
   if (sending.value) return sending.value;
   const job = merges.value.at(-1);
   if (!job) return null;
-  if (["checking", "conflict", "failed"].includes(job.status)) return job;
-  if (job.status === "effective" && Date.now() - Date.parse(job.decided_at || job.updated_at || job.created_at || 0) < CARD_HOURS * 3600000) return job;
-  return null;
+  return ["checking", "conflict", "failed"].includes(job.status) ? job : null;
 });
 const busy = computed(() => ["checking", "conflict", "failed"].includes(card.value?.status));
 const card_rows = computed(() => (card.value?.candidate_ids || []).map(id => (data.value.suggestions || []).find(item => item.id === id)).filter(Boolean));
-const card_open = ref(false), full_open = ref(false), keep = ref({});
+const card_open = ref(false), keep = ref({});
 async function submit() {
   const ids = chosen_ids.value;
   if (!ids.length || busy.value) return;
@@ -111,21 +109,6 @@ function talk_conflict() {
   const lines = (job.conflicts || []).map(item => t("· {scenario}：「{left}」和「{right}」", { scenario: item.scenario, left: item.left_text, right: item.right_text }));
   bridge.chat_with_moss([t("这批经验合并有冲突（批次 {id}），我们理一下，确认后请替我重新合并：", { id: job.id }), ...lines].join(String.fromCharCode(10)), true);
 }
-const undo = () => act({ action: "undo-merge", id: card.value.id });
-
-// What changed in an effective batch, sentence by sentence: changed (paired), added and removed.
-function split(text) { return String(text || "").split(/\n+/).map(line => line.trim()).filter(Boolean); }
-const changes = computed(() => {
-  const job = card.value;
-  if (job?.status !== "effective" || job.before == null || job.after == null) return null;
-  const before = split(job.before), after = split(job.after);
-  const removed = before.filter(line => !after.includes(line)), added = after.filter(line => !before.includes(line));
-  const pairs = Math.min(removed.length, added.length);
-  return {
-    changed: Array.from({ length: pairs }, (_, index) => ({ before: removed[index], after: added[index], parts: diff_parts(removed[index], added[index]) })),
-    added: added.slice(pairs), removed: removed.slice(pairs), same: after.length - added.length,
-  };
-});
 const failure_text = job => ({ moss: t("MOSS 没有完成合并。"), timeout: t("等待 MOSS 超时。"), stale: t("规则在合并时变了，请重试。"),
   delivery: t("没有送到 MOSS，请检查软件登录或额度。"), not_configured: t("还没有配置 MOSS。") })[job.failure] || t("MOSS 没有完成合并。");
 const moss_configured = computed(() => Boolean(data.value.review?.configured));
@@ -143,43 +126,16 @@ defineExpose({ waiting_count });
     <article v-if="card && !workflowsOnly" class="experience-group experience-merge" :class="`is-${card.status}`">
       <header class="experience-merge-head">
         <UIcon v-if="card.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
-        <UIcon v-else-if="card.status === 'effective'" name="i-lucide-check-circle-2" />
         <UIcon v-else name="i-lucide-alert-triangle" />
         <button type="button" class="experience-merge-title" :aria-expanded="card_open" @click="card_open = !card_open">
           <strong>{{ card.status === "checking" ? t("合并中 · {count} 条", { count: card.candidate_ids?.length || 0 })
-            : card.status === "effective" ? t("已生效 · {count} 条", { count: card.candidate_ids?.length || 0 })
             : card.status === "conflict" ? t("有冲突 · 没有生效") : t("没合并成") }}</strong>
-          <small>{{ card.status === "checking" ? t("一般几十秒，可以先去做别的") : card.status === "effective" ? t("{time} · 主持人下次被唤醒起读到", { time: short_time(card.decided_at || card.updated_at) })
-            : card.status === "conflict" ? (card.reason || t("有几处和现有规则说法相反")) : failure_text(card) }}</small>
+          <small>{{ card.status === "checking" ? t("一般几十秒，可以先去做别的") : card.status === "conflict" ? (card.reason || t("有几处和现有规则说法相反")) : failure_text(card) }}</small>
         </button>
-        <UButton v-if="card.status === 'effective'" size="sm" color="neutral" variant="outline" :label="t('撤销')" :disabled="!card.can_undo"
-          :title="card.can_undo ? t('整批退回，这几条回到列表') : t('之后又改过，不能整批撤销')" @click="undo" />
       </header>
       <ul v-if="card_open && card_rows.length" class="experience-sources">
         <li v-for="row in card_rows" :key="row.id" class="experience-meta">{{ row.text }}</li>
       </ul>
-      <div v-if="changes" class="experience-merge-body">
-        <template v-if="changes.changed.length">
-          <small>{{ t("改了 {count} 句", { count: changes.changed.length }) }}</small>
-          <p v-for="(line, index) in changes.changed" :key="'c' + index" class="experience-merge-line">
-            <template v-if="line.parts"><span v-for="(part, k) in line.parts.removed.filter(p => p.changed)" :key="'r' + k" class="experience-removed">{{ part.text }}</span> <span v-for="(part, k) in line.parts.added" :key="'a' + k" :class="{ 'experience-added': part.changed }">{{ part.text }}</span></template>
-            <template v-else><span class="experience-removed">{{ line.before }}</span> <span class="experience-added">{{ line.after }}</span></template>
-          </p>
-        </template>
-        <template v-if="changes.added.length">
-          <small>{{ t("加了 {count} 句", { count: changes.added.length }) }}</small>
-          <p v-for="(line, index) in changes.added" :key="'n' + index" class="experience-merge-line"><span class="experience-added">{{ line }}</span></p>
-        </template>
-        <template v-if="changes.removed.length">
-          <small>{{ t("删了 {count} 句", { count: changes.removed.length }) }}</small>
-          <p v-for="(line, index) in changes.removed" :key="'d' + index" class="experience-merge-line"><span class="experience-removed">{{ line }}</span></p>
-        </template>
-        <button type="button" class="experience-link" @click="full_open = !full_open">{{ t("其余 {count} 句没变 · 全文", { count: changes.same }) }} ›</button>
-        <div v-if="full_open" class="experience-merge-full">
-          <div><small>{{ t("合并前") }}</small><p class="experience-text">{{ card.before }}</p></div>
-          <div><small>{{ t("合并后") }}</small><p class="experience-text">{{ card.after }}</p></div>
-        </div>
-      </div>
       <!-- A conflict is talked through in MOSS's window (its question controls are there), not picked here (#26015). -->
       <div v-if="card.status === 'conflict'" class="experience-merge-body">
         <div v-for="item in card.conflicts || []" :key="conflict_key(item)" class="experience-conflict">

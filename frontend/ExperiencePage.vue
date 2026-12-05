@@ -9,6 +9,7 @@ import { diff_parts } from "./experience-diff.js";
 import LimitPicker from "./LimitPicker.vue";
 import ExperiencePreview from "./ExperiencePreview.vue";
 import ExperienceCandidates from "./ExperienceCandidates.vue";
+import ExperienceMergeChanges from "./ExperienceMergeChanges.vue";
 import ExperienceMembers from "./ExperienceMembers.vue";
 import ExperienceBuiltin from "./ExperienceBuiltin.vue";
 import { effective_host_model_rules, host_model_rule_id } from "../runner/adapters/profiles.mjs";
@@ -99,7 +100,7 @@ const change_log = computed(() => {
   const rows = [];
   for (const job of admissions.value.filter(item => item.operation === "merge" && ["effective"].includes(item.status)))
     rows.push({ key: "merge:" + job.id, kind: "merge", at: job.decided_at || job.updated_at, title: t("MOSS 合并 · {count} 条 · 已生效", { count: job.candidate_ids?.length || 0 }),
-      lines: [job.before ? t("合并前：{text}", { text: job.before }) : "", job.after ? t("合并后：{text}", { text: job.after }) : ""].filter(Boolean) });
+      job, lines: [] });
   const expired = new Map();
   for (const item of confirmed.value.history || []) {
     if (item.status === "merge_undone") rows.push({ key: "undo:" + (item.id || item.decided_at), kind: "undo", at: item.decided_at, title: t("MOSS 合并 · {count} 条 · 已撤销", { count: item.candidate_ids?.length || 0 }), lines: [] });
@@ -115,6 +116,20 @@ const change_log = computed(() => {
   for (const row of expired.values()) rows.push({ ...row, title: t("7 天没处理，收起 {count} 条", { count: row.items.length }) });
   return rows.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 50);
 });
+// 最近 on the overview: reviews and merges that took effect, newest first; 记录 lists reviews only (merges are under 改动).
+const LOG_ROWS = 5;
+const log_rows = computed(() => {
+  const reviews = [...(confirmed.value.reviews || [])].reverse()
+    .map(row => ({ key: "review:" + row.source.room_id + ":" + row.source.message_id, kind: "review", at: row.created_at, row }));
+  if (tab.value !== "overview") return reviews;
+  const merges = admissions.value.filter(job => job.operation === "merge" && job.status === "effective")
+    .map(job => ({ key: "merge:" + job.id, kind: "merge", at: job.decided_at || job.updated_at || job.applied_at, job }));
+  return [...reviews, ...merges].sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, LOG_ROWS);
+});
+async function undo_merge(job) {
+  try { await bridge.manage_experience({ action: "undo-merge", id: job.id }); }
+  catch (error) { bridge.notify("error", error.message); }
+}
 async function restore_candidates(items) {
   for (const item of items) {
     try { await bridge.manage_experience({ action: "restore-candidate", id: item.id }); }
@@ -757,32 +772,45 @@ function save() {
       <!-- ④-C The review log: each row opens where it happened. -->
       <section v-else-if="tab === 'log' || tab === 'overview'" class="experience-section">
         <div v-if="tab === 'overview'" class="experience-group-head"><h2 class="experience-group-title">{{ t("最近") }}</h2><button type="button" class="experience-link" @click="tab = 'log'">{{ t("全部") }} ›</button></div>
-        <p v-if="!confirmed.reviews?.length" class="experience-group experience-empty-card">{{ t("还没有复盘记录。") }}</p>
+        <p v-if="!log_rows.length" class="experience-group experience-empty-card">{{ t("还没有复盘记录。") }}</p>
         <ul v-else class="experience-group">
-          <li v-for="row in [...(confirmed.reviews || [])].reverse().slice(0, tab === 'overview' ? 5 : undefined)" :key="row.source.room_id + ':' + row.source.message_id" class="experience-log-row">
-            <div class="experience-log-line">
-              <button type="button" class="experience-log-main" @click="follow_source(row.source)">
-                <span class="experience-log-text">{{ first_line(row.text) }}</span>
-                <span class="experience-tags">
-                  <span class="experience-tag">{{ row.source.kind === "moss" ? t("MOSS 每日复盘") : row.source.kind === "host" ? room_name(row.source.room_id) : t("你") }}</span>
-                  <span class="experience-tag">{{ short_time(row.created_at) }}</span>
-                  <span v-if="report_scope(row)" class="experience-tag">{{ report_scope(row) }}</span>
-                  <span v-if="log_result(row)" class="experience-tag is-result">{{ log_result(row) }}</span>
-                </span>
-              </button>
-              <UButton v-if="row.source.cited === 'scheduled' && report_items(row).length" size="xs" color="neutral" variant="ghost"
-                :icon="log_open[row.source.message_id] ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" :aria-label="t('展开')" @click="log_open[row.source.message_id] = !log_open[row.source.message_id]" />
-              <UIcon v-else name="i-lucide-chevron-right" class="experience-history-arrow" />
-            </div>
-            <ul v-if="log_open[row.source.message_id]" class="experience-sources">
-              <li v-for="item in report_items(row)" :key="item.id">
-                <button type="button" class="experience-history-item" @click="open_item(item)">
-                  <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
-                  <span class="experience-history-text">{{ item.text }}</span>
-                  <span class="experience-tag" :class="`is-${item.status || 'pending'}`">{{ experience_status(item.status) }}</span>
+          <li v-for="item in log_rows" :key="item.key" class="experience-log-row">
+            <template v-if="item.kind === 'merge'">
+              <div class="experience-log-line">
+                <button type="button" class="experience-log-main" :aria-expanded="Boolean(log_open[item.key])" @click="log_open[item.key] = !log_open[item.key]">
+                  <span class="experience-log-text">{{ t("MOSS 合并 · {count} 条 · 已生效", { count: item.job.candidate_ids?.length || 0 }) }}</span>
+                  <span class="experience-tags"><span class="experience-tag">{{ short_time(item.at) }}</span></span>
                 </button>
-              </li>
-            </ul>
+                <UButton v-if="item.job.can_undo" size="xs" color="neutral" variant="ghost" :label="t('撤销')" :title="t('整批退回，这几条回到列表')" @click="undo_merge(item.job)" />
+                <UIcon v-else :name="log_open[item.key] ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" class="experience-history-arrow" />
+              </div>
+              <ExperienceMergeChanges v-if="log_open[item.key]" :job="item.job" />
+            </template>
+            <template v-else>
+              <div class="experience-log-line">
+                <button type="button" class="experience-log-main" @click="follow_source(item.row.source)">
+                  <span class="experience-log-text">{{ first_line(item.row.text) }}</span>
+                  <span class="experience-tags">
+                    <span class="experience-tag">{{ item.row.source.kind === "moss" ? t("MOSS 每日复盘") : item.row.source.kind === "host" ? room_name(item.row.source.room_id) : t("你") }}</span>
+                    <span class="experience-tag">{{ short_time(item.row.created_at) }}</span>
+                    <span v-if="report_scope(item.row)" class="experience-tag">{{ report_scope(item.row) }}</span>
+                    <span v-if="log_result(item.row)" class="experience-tag is-result">{{ log_result(item.row) }}</span>
+                  </span>
+                </button>
+                <UButton v-if="item.row.source.cited === 'scheduled' && report_items(item.row).length" size="xs" color="neutral" variant="ghost"
+                  :icon="log_open[item.row.source.message_id] ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" :aria-label="t('展开')" @click="log_open[item.row.source.message_id] = !log_open[item.row.source.message_id]" />
+                <UIcon v-else name="i-lucide-chevron-right" class="experience-history-arrow" />
+              </div>
+              <ul v-if="log_open[item.row.source.message_id]" class="experience-sources">
+                <li v-for="entry in report_items(item.row)" :key="entry.id">
+                  <button type="button" class="experience-history-item" @click="open_item(entry)">
+                    <UIcon :name="entry.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" :class="entry.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
+                    <span class="experience-history-text">{{ entry.text }}</span>
+                    <span class="experience-tag" :class="`is-${entry.status || 'pending'}`">{{ experience_status(entry.status) }}</span>
+                  </button>
+                </li>
+              </ul>
+            </template>
           </li>
         </ul>
       </section>
@@ -798,7 +826,8 @@ function save() {
               </button>
               <UButton v-if="row.kind === 'expired'" size="xs" color="neutral" variant="ghost" :label="t('放回')" @click="restore_candidates(row.items)" />
             </div>
-            <ul v-if="log_open[row.key]" class="experience-sources">
+            <ExperienceMergeChanges v-if="log_open[row.key] && row.job" :job="row.job" />
+            <ul v-else-if="log_open[row.key]" class="experience-sources">
               <li v-for="(line, index) in row.lines" :key="index" class="experience-meta">{{ line }}</li>
             </ul>
           </li>

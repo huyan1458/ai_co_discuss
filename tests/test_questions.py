@@ -169,6 +169,14 @@ class QuestionTests(base.HostRoomTests):
         back = next(item for item in self.pending_of("Codex") if item["message_id"] == answered["message_id"])
         self.assertEqual(back["question"]["user_decision"]["version"], 2)
 
+    def test_answer_messages_carry_the_question_they_answered(self):
+        receipt = self.ask_owner_question()
+        delegated = self.answer_question(receipt["question_id"], 1, action="delegate", text="你定")[1]
+        card = self.request(f"{self.path}/messages/{delegated['message_id']}")[1]["question_answer"]
+        self.assertEqual((card["id"], card["asker"], card["action"], card["text"]), (receipt["question_id"], "Codex", "delegate", "你定"))
+        self.assertEqual([option["id"] for option in card["questions"][0]["options"]], ["A", "B"], "every option, chosen or not")
+        self.assertNotIn("question_answer", self.request(f"{self.path}/messages/{receipt['message_id']}")[1], "the question's own message")
+
     def test_a_delegated_question_is_answered_by_the_hosts_decision(self):
         receipt = self.ask_owner_question()
         self.answer_question(receipt["question_id"], 1, action="delegate", text="你定，别超预算")

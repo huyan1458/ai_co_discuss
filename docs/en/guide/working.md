@@ -95,6 +95,8 @@ When a member needs you to make a decision, a question card appears above the co
 2. If you are unsure, select “Discuss & recommend”. The host’s recommendation updates the card, but waits for your final confirmation. Or choose “Let host decide”. Decisions that require your authorization, such as permissions, spending, or extra rounds, still require you.
 3. Select “Cancel this question” if you no longer want to proceed. Any handoff tied to the question is canceled too.
 
+When you submit, the card closes and your answer appears in the conversation at once. It shows each question with all of its options: the ones you chose are highlighted and the rest are dimmed. Your own text and any choice to hand the question to the host are shown too.
+
 ### 7. Inspect a run and troubleshoot a room
 
 - The host may receive an alert when a member has been quiet for a while. If the runner has confirmed that the member cannot report progress, the room skips this alert. Check the member’s original window to see whether it is still working.

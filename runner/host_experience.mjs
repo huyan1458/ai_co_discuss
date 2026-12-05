@@ -41,7 +41,9 @@ export function legacy_text(state) { return state.entries.find(item => item.id =
 
 /** Render all enabled rules for the host. */
 export function applicable_text(state) {
-  if (!has_expired_entries(state) && state.organized?.entries_revision === experience_entries_revision(state) && state.organized.text) return state.organized.text;
+  // Built again from the kept sections so a stored text follows formatting fixes.
+  if (!has_expired_entries(state) && state.organized?.entries_revision === experience_entries_revision(state) && state.organized.text)
+    return state.organized.sections ? sections_text(state.entries, state.organized.sections) : state.organized.text;
   return state.entries.filter(item => item.enabled && !expired_entry(item))
     .map(item => `[${item.id}] ${item.text}`).join('\n\n');
 }
@@ -591,8 +593,11 @@ function sections_text(entries, sections) {
     throw new Error(t('整理稿必须恰好引用每条启用经验一次。'));
   const labels = [t('硬性要求'), t('选人与分工'), t('推进与确认')];
   return SECTIONS.map((key, i) => sections[key].length ? '### ' + labels[i] + '\n' +
-    sections[key].map(id => '- ' + entries.find(row => row.id === id).text + ' [' + id + ']').join('\n') : '').filter(Boolean).join('\n\n');
+    sections[key].map(id => strategy_item(entries.find(row => row.id === id).text, id)).join('\n') : '').filter(Boolean).join('\n\n');
 }
+
+// An entry written as a list keeps its own markers; another "- " in front would nest its first line.
+const strategy_item = (text, id) => (/^\s*[-*] /.test(text) ? text : '- ' + text) + ' [' + id + ']';
 
 function next_sources(row, job) {
   if (job.operation === 'revoke-source') return source_rows(row).filter(source => !same_source(source, job.revoke_source));

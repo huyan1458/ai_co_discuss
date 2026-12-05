@@ -1034,7 +1034,7 @@ export function member_platform(name) {
 export function prompt_layers(home, settings) {
   try {
     settings ??= JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
-    return { ...settings.system_prompts, host: applicable_text(experiences(settings)) };
+    return { ...settings.system_prompts, host: with_channel_locale(home, () => applicable_text(experiences(settings))) };
   } catch { return {}; }
 }
 

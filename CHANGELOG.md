@@ -2,6 +2,11 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.16 (2026-12-05 00:58)
+
+- Changed: After you submit a question card, your answer appears in the chat right away, showing the question and all options with your choice highlighted.
+- Changed: Merged rules appear under "Recent" at the bottom of the overview, with a line-by-line comparison and "Undo" for the whole batch.
+
 ## 0.6.15 (2026-12-04 22:59)
 
 - Fixed: On phones, the keyboard no longer covers the editor or comment box when editing project files.

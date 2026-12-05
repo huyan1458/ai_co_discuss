@@ -3702,6 +3702,9 @@ def message_with_attachments(connection, row, owner=False):
         return {**message, "text": "", "summary": "", "suggestions": [], "attachments": []}
     if media_meta:
         message["media_request"] = json.loads(media_meta)
+    if message["source"] == "user" and message["author"] == "用户":
+        if answered := questions.answered_by(connection, message["room_id"], message["id"]):
+            message["question_answer"] = answered
     message["texts"] = load_texts(connection, "message", message["id"])
     template = message["texts"].get("trigger", {}).get("template")
     if template in (STEWARD_PROACTIVE_TEMPLATE, STEWARD_SESSION_TEMPLATE, "steward_scheduled"):

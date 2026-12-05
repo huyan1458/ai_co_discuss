@@ -799,6 +799,23 @@ def request_context(connection, request):
     return {"question": context}
 
 
+def answered_by(connection, room_id, message_id):
+    """The question an owner message answered, for the page's question-answer card; None for any other message.
+
+    Read from the question's own events, so an earlier "recommend" or "delegate" message keeps its question after a
+    later answer moves `request_message_id` on.
+    """
+    row = connection.execute("""SELECT q.id,q.asker,q.items,e.kind,e.detail FROM question_events e
+        JOIN room_questions q ON q.id=e.question_id
+        WHERE q.room_id=? AND e.kind IN ('answered','recommend','delegate') AND json_extract(e.detail,'$.message_id')=?
+        ORDER BY e.id LIMIT 1""", (room_id, message_id)).fetchone()
+    if not row:
+        return None
+    record = json.loads(row["detail"])
+    return {"id": row["id"], "asker": row["asker"], "questions": stored_items(row), "action": record.get("action", "answer"),
+            "answers": record.get("answers", []), "text": record.get("text", "")}
+
+
 def room_questions_view(connection, room_id):
     """Open questions for the room view, in presentation order (the page opens the first waiting card)."""
     return [public(connection, row) for row in connection.execute(
